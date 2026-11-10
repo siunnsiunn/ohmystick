@@ -230,6 +230,7 @@ extern volatile uint32_t g_lcd_contended;
 extern volatile uint32_t g_lcd_wait_max_ms;
 esp_err_t lcd_init(void);
 void lcd_fill_rect(int x0, int y0, int x1, int y1, uint16_t rgb565);
+void lcd_xform(int ox, int oy, int s);   // scale everything drawn with lcd_fill_rect (and lines, circles) around (ox, oy); s = 1 off
 void lcd_draw_mono(int x, int y, int w, int h, const uint8_t *bits, uint16_t fg, uint16_t bg);
 extern volatile bool g_bar_dirty;
 void lcd_clear(uint16_t rgb565);

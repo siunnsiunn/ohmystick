@@ -2,50 +2,35 @@
 #include "vox_internal.h"
 #include "stick_msg.h"
 
-// Launcher: a two-column grid, every app on one page (up to eight), the selected
-// app's description in a strip at the bottom.
-// prev >= 0: only the previously selected cell, the new one and the description strip
-// change, so repaint just those (switching is then instant). prev < 0: whole screen.
+// Launcher: one app at a time, big. The side button steps through them, the front button opens the
+// one on screen; dots at the bottom show which of them it is. The 28 px icons are drawn 3 times
+// as big (lcd_xform), the name in double size, the description below it.
+// prev is unused now (the whole picture is redrawn); it stays so the callers need not change.
 void lcd_draw_menu(int sel, int prev)
 {
+    (void)prev;
     if (!g_lcd) return;
     int n = launcher_count();
-    const int cols = 2, gap = 3, margin = 3;
-    int rows = (n + cols - 1) / cols;
-    const int top = BAR_H + 3;
-    const int strip = 20;                                   // bottom strip for the description
-    int cell_w = (LCD_W - 2 * margin - gap * (cols - 1)) / cols;
-    int cell_h = (LCD_H - top - strip - gap * (rows - 1)) / rows;
-    bool partial = prev >= 0 && prev < n && prev != sel;
+    if (sel < 0 || sel >= n) sel = 0;
+    const app_t *a = launcher_app(sel);
+    const int scale = 3, icon_px = 28 * scale;                    // 84 px
     xSemaphoreTake(g_pres_lcd_mu, portMAX_DELAY);
-    if (partial) lcd_fill_rect(0, LCD_H - strip, LCD_W, LCD_H, COL_BLACK);
-    else         lcd_clear(COL_BLACK);
+    lcd_clear(COL_BLACK);
+    int ix = (LCD_W - icon_px) / 2, iy = BAR_H + 14;
+    lcd_xform(ix, iy, scale);
+    if (a->icon) a->icon(ix, iy, a->color, COL_BLACK);
+    lcd_xform(0, 0, 1);
+    const char *nm = a->name_zh ? a->name_zh : a->name;
+    zh_center(iy + icon_px + 14, nm, a->color, zh_text_width(nm, 2) <= LCD_W - 4 ? 2 : 1);
+    if (a->desc_zh) zh_center(iy + icon_px + 14 + 30, a->desc_zh, COL_LIGHT_GRAY, 1);
+    // position dots: the current one big and in the app's colour
+    const int step = 16, dy = LCD_H - 20;
+    int x0 = (LCD_W - (n - 1) * step) / 2;
     for (int i = 0; i < n; i++) {
-        if (partial && i != sel && i != prev) continue;
-        const app_t *a = launcher_app(i);
-        int x = margin + (i % cols) * (cell_w + gap);
-        int y = top + (i / cols) * (cell_h + gap);
-        bool on = (i == sel);
-        uint16_t col = a->color;
-        if (partial) lcd_fill_rect(x, y, x + cell_w, y + cell_h, COL_BLACK);
-        if (on) {
-            lcd_fill_rect(x, y, x + cell_w, y + cell_h, col);
-        } else {
-            lcd_fill_rect(x, y, x + cell_w, y + 2, col);
-            lcd_fill_rect(x, y + cell_h - 2, x + cell_w, y + cell_h, col);
-            lcd_fill_rect(x, y, x + 2, y + cell_h, col);
-            lcd_fill_rect(x + cell_w - 2, y, x + cell_w, y + cell_h, col);
-        }
-        uint16_t fg = on ? COL_BLACK : col;
-        uint16_t bg = on ? col : COL_BLACK;
-        int icon_y = y + (cell_h - 28 - 16) / 2;
-        if (a->icon) a->icon(x + (cell_w - 28) / 2, icon_y, fg, bg);
-        const char *nm = a->name_zh ? a->name_zh : a->name;
-        int nx = x + (cell_w - zh_text_width(nm, 1)) / 2;
-        zh_text(nx < x ? x : nx, icon_y + 28 + 4, nm, fg, bg, 1);
+        int cx = x0 + i * step;
+        if (i == sel) lcd_fill_rect(cx - 5, dy - 5, cx + 5, dy + 5, a->color);
+        else          lcd_fill_rect(cx - 2, dy - 2, cx + 3, dy + 3, COL_LIGHT_GRAY);
     }
-    const app_t *s = launcher_app(sel);
-    if (s && s->desc_zh) zh_center(LCD_H - 16, s->desc_zh, s->color, 1);
     statusbar_paint_if_dirty();
     xSemaphoreGive(g_pres_lcd_mu);
 }

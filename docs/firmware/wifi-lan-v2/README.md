@@ -8,7 +8,7 @@
 |---|---|---|
 | `bootloader.bin` | `0x0` | `01ff8d7066155330d2b38645cd7690d79b6081896afde4b9d7160ae7a9c1ec90`（和 wifi-lan 相同） |
 | `partition-table.bin` | `0x8000` | `5295e8c42d6fb5f95e4e8a185932c6191d27cfc5078322475347e40e71af815a`（和 wifi-lan 相同） |
-| `voxstick.bin` | `0x10000` | `963bf43f217f4e8ea5490694c3493e5b5090a37523b686da74ba384f3064d178` |
+| `voxstick.bin` | `0x10000` | `d3b1c19fe702e61e95d6f0761d3e2148dbfcc09c193db6892aa485b062c83678` |
 
 **還沒在實機上測過。** 順序很重要：先更新電腦端、確認舊韌體不受影響，再刷新韌體，這樣出問題比較好定位。
 

@@ -158,7 +158,28 @@ static void lcd_flush(void)
     if (g_lcd_io) esp_lcd_panel_io_tx_param(g_lcd_io, 0x00, NULL, 0);   // ST7789 NOP
 }
 
+static int s_xf_s = 1, s_xf_ox = 0, s_xf_oy = 0;
+
+// While on (s > 1), every rectangle (and so every line and circle, which are built from them) is
+// scaled s times around (ox, oy): the 28 px menu icons are drawn as they are, just bigger.
+// Call lcd_xform(0, 0, 1) to switch it off again.
+void lcd_xform(int ox, int oy, int s)
+{
+    s_xf_s = s < 1 ? 1 : s; s_xf_ox = ox; s_xf_oy = oy;
+}
+
+static void lcd_fill_rect_raw(int x0, int y0, int x1, int y1, uint16_t rgb565);
+
 void lcd_fill_rect(int x0, int y0, int x1, int y1, uint16_t rgb565)
+{
+    if (s_xf_s > 1) {
+        x0 = s_xf_ox + (x0 - s_xf_ox) * s_xf_s; x1 = s_xf_ox + (x1 - s_xf_ox) * s_xf_s;
+        y0 = s_xf_oy + (y0 - s_xf_oy) * s_xf_s; y1 = s_xf_oy + (y1 - s_xf_oy) * s_xf_s;
+    }
+    lcd_fill_rect_raw(x0, y0, x1, y1, rgb565);
+}
+
+static void lcd_fill_rect_raw(int x0, int y0, int x1, int y1, uint16_t rgb565)
 {
     if (!g_lcd) return;
     if (x0 < 0) x0 = 0;
