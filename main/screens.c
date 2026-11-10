@@ -16,7 +16,7 @@ void lcd_draw_menu(int sel, int prev)
     const int scale = 3, icon_px = 28 * scale;                    // 84 px
     xSemaphoreTake(g_pres_lcd_mu, portMAX_DELAY);
     lcd_clear(COL_BLACK);
-    int ix = (LCD_W - icon_px) / 2, iy = BAR_H + 14;
+    int ix = (LCD_W - icon_px) / 2, iy = BAR_H + 28;       // the Wi-Fi arcs reach above the icon box, so leave room under the status bar
     lcd_xform(ix, iy, scale);
     if (a->icon) a->icon(ix, iy, a->color, COL_BLACK);
     lcd_xform(0, 0, 1);
