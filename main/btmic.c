@@ -1,6 +1,10 @@
 #include "btmic.h"
 #include "esp_random.h"
 #include "inbox.h"
+#include "stick_msg.h"
+
+void beep_cancel(void);   // beep.c (also declared in vox_internal.h): cut a result beep short before recording
+bool beep_busy(void);     // beep.c: the beep task has not put the microphone registers back yet
 
 #include <string.h>
 
@@ -38,9 +42,12 @@ static const ble_uuid128_t k_ctrl_uuid  = VOX_UUID(0x02);
 #define MAX_FRAMES        3000                     // 60 s safety stop
 #define STATUS_HOLD_MS    3000                     // how long DONE/ERR stay up
 #define BUSY_HOLD_MS      60000                    // BUSY lasts until DONE/ERR (or this)
+#define KEPT_HOLD_MS      5000
+#define FAIL_HOLD_MS      6000
+#define LIVE_WAIT_MS      60000                    // a live take with no answer after this long: "not sure"
 
 enum { TYPE_AUDIO = 1, TYPE_END = 2, TYPE_START = 3 };
-enum { CTRL_BUSY = 1, CTRL_DONE = 2, CTRL_ERR = 3, CTRL_FULL = 4 /* local only */, CTRL_PING = 5, CTRL_RETRY = 6 /* Mac: stored recording incomplete, send again */ };
+enum { CTRL_BUSY = 1, CTRL_DONE = 2, CTRL_ERR = 3, CTRL_FULL = 4 /* local only */, CTRL_UNSURE = 0x20 /* local only */, CTRL_PING = 5, CTRL_RETRY = 6 /* Mac: stored recording incomplete, send again */ };
 #define PEER_ALIVE_MS     6000                     // no heartbeat for this long = no Mac listening
 #define FLAG_OFFLINE      0x01                     // frame header byte 7: stored recording
 
@@ -60,6 +67,15 @@ static volatile bool     s_rec_offline = false;
 static volatile bool     s_ping_seen = false;      // heartbeat from the Mac helper
 static volatile TickType_t s_last_ping = 0;
 static volatile uint16_t s_ctrl_session = 0;       // session the last DONE/ERR/BUSY refers to (0 = unknown)
+// The Mac's verdict on a live take (stick_msg.h 'R'). Kept apart from s_ctrl_status so that
+// ack_service() (stored recordings) is untouched by it.
+static volatile uint8_t  s_res = 0;
+static volatile uint16_t s_res_count = 0;
+static volatile uint16_t s_res_sess = 0;
+static volatile uint8_t  s_res_seq = 0;
+static volatile uint16_t s_live_sess = 0;          // session of the last live take, 0 = none waiting or it was a stored one
+static volatile bool     s_live_wait = false;      // a live take was sent and no DONE/ERR has come back
+static TickType_t        s_live_wait_until = 0;
 static volatile uint16_t s_retry_sess = 0;         // Mac asked for this session to be sent again
 static volatile bool     s_retry_flag = false;
 // A stored recording that has been sent and is waiting for the Mac's DONE. It is
@@ -114,12 +130,19 @@ static int ctrl_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
 {
     (void)conn; (void)attr; (void)arg;
     if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_UNLIKELY;
-    // [status] or [status, session lo, session hi]
-    uint8_t buf[3] = {0};
+    // [status] or [status, session lo, session hi], or the 6 byte 'R' result of stick_msg.h
+    uint8_t buf[8] = {0};
     uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
     if (len < 1) return 0;
     if (len > sizeof(buf)) len = sizeof(buf);
     if (os_mbuf_copydata(ctxt->om, 0, len, buf) != 0) return 0;
+    stick_result_t res;
+    if (stick_msg_result(buf, len, &res)) {
+        s_res = res.outcome; s_res_count = res.count; s_res_sess = res.session;
+        s_res_seq++;
+        return 0;
+    }
+    if (buf[0] == MSG_RESULT || len > 3) return 0;     // some other future message: ignore
     uint8_t b = buf[0];
     uint16_t sess = len >= 3 ? (uint16_t)(buf[1] | (buf[2] << 8)) : 0;
     if (b == CTRL_PING) {
@@ -135,8 +158,10 @@ static int ctrl_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
     if (b == CTRL_BUSY || b == CTRL_DONE || b == CTRL_ERR) {
         s_ctrl_session = sess;
         s_ctrl_status = b;
-        s_ctrl_until = xTaskGetTickCount() +
-                       pdMS_TO_TICKS(b == CTRL_BUSY ? BUSY_HOLD_MS : STATUS_HOLD_MS);
+        uint32_t hold = b == CTRL_BUSY ? BUSY_HOLD_MS : STATUS_HOLD_MS;
+        if (b != CTRL_BUSY && s_res && sess == s_res_sess) hold = s_res == OUT_KEPT ? KEPT_HOLD_MS : FAIL_HOLD_MS;
+        s_ctrl_until = xTaskGetTickCount() + pdMS_TO_TICKS(hold);
+        if (b != CTRL_BUSY && (sess == 0 || sess == s_live_sess)) s_live_wait = false;
         ESP_LOGI(TAG, "ctrl status %u", b);
     }
     return 0;
@@ -192,6 +217,11 @@ void btmic_on_subscribe(uint16_t conn_handle, uint16_t attr_handle, uint8_t cur_
 
 void btmic_on_disconnect(void)
 {
+    if (s_live_wait && s_ack_slot < 0) {               // the answer for a live take can no longer arrive
+        s_live_wait = false;
+        s_ctrl_status = CTRL_UNSURE;
+        s_ctrl_until = xTaskGetTickCount() + pdMS_TO_TICKS(FAIL_HOLD_MS);
+    }
     s_link_ok = false;
     s_sub = false;
     s_ping_seen = false;
@@ -254,6 +284,7 @@ static void fill_header(uint8_t *f, uint8_t type, uint16_t seq, int pred, int id
     f[7] = flags;
     uint16_t p = (uint16_t)(int16_t)pred;
     f[8] = p & 0xFF; f[9] = p >> 8; f[10] = (uint8_t)idx;
+    f[11] = CAPS_RESULT;                        // we understand 'R' (not 'L': no pictures over BLE)
 }
 
 // The end frame carries the final sequence number so the Mac can tell whether
@@ -285,10 +316,19 @@ static void record_session(void)
     uint16_t seq = 0;
     int dropped = 0;
 
+    // A beep from the last result may still be playing; the microphone registers are only back once
+    // it ends. Cut it short and throw away what the microphone gave meanwhile.
+    beep_cancel();
+    for (int waited = 0; beep_busy() && waited < 30 && s_reader; waited++) s_reader(pcm, SAMPLES_PER_FRAME);
+    if (s_reader) s_reader(pcm, SAMPLES_PER_FRAME);
+
     if (off) {
         if (!inbox_begin()) { s_recording = false; return; }
     } else {
         s_session = next_session();
+        s_res = 0;
+        s_live_sess = 0;
+        s_live_wait = false;
         fill_header(frame, TYPE_START, seq++, 0, 0, flags);
         if (!send_frame(frame, HEADER_LEN)) dropped++;
     }
@@ -323,6 +363,9 @@ static void record_session(void)
         ESP_LOGI(TAG, "offline recording %s: %u frames", ok ? "saved" : "discarded", seq);
     } else {
         send_end(frame, seq, flags);
+        s_live_sess = s_session;
+        s_live_wait = true;
+        s_live_wait_until = xTaskGetTickCount() + pdMS_TO_TICKS(LIVE_WAIT_MS);
         ESP_LOGI(TAG, "session %u: %u frames, %d dropped", s_session, seq, dropped);
     }
 }
@@ -374,6 +417,7 @@ static void sync_step(void)
     send_end(frame, seq, FLAG_OFFLINE);
     s_ack_slot = slot;
     s_ack_sess = s_session;
+    s_live_sess = 0;                                   // from here on the answers are about a stored recording
     s_ack_start = xTaskGetTickCount();
     s_ack_until = s_ack_start + pdMS_TO_TICKS(ACK_WAIT_MS);
 }
@@ -415,6 +459,11 @@ static void rec_task(void *arg)
         vox_hb_rec++;
         link_refresh();
         ack_service();
+        if (s_live_wait && s_ack_slot < 0 && (int32_t)(xTaskGetTickCount() - s_live_wait_until) >= 0) {
+            s_live_wait = false;
+            s_ctrl_status = CTRL_UNSURE;
+            s_ctrl_until = xTaskGetTickCount() + pdMS_TO_TICKS(FAIL_HOLD_MS);
+        }
         vox_pair_service();
         // Short idle tick while there is erasing to do or a Mac to talk to, slow otherwise.
         TickType_t wait = (s_maint_ok && inbox_maintain_needed()) ? pdMS_TO_TICKS(60) : pdMS_TO_TICKS(1000);
@@ -451,9 +500,19 @@ void btmic_debug(char *buf, size_t n)
     snprintf(buf, n, "S%u-%u R%d", (unsigned)s_sync_reason, (unsigned)(s_sync_tries % 100), s_last_rc);
 }
 
+void btmic_result(btmic_result_t *r)
+{
+    bool mine = s_res && s_res_sess == s_ctrl_session;
+    r->outcome = mine ? s_res : 0;
+    r->count   = mine ? s_res_count : 0;
+    r->live    = mine && s_res_sess == s_live_sess;
+    r->seq     = s_res_seq;
+}
+
 bool btmic_start(bool offline)
 {
     if (s_recording || !s_task) return false;
+    beep_cancel();                                     // a result beep must not hold up the next take
     if (offline) {
         if (!inbox_has_free()) {                 // no erased slot (yet)
             s_ctrl_status = CTRL_FULL;
@@ -487,7 +546,10 @@ btmic_ui_t btmic_ui_state(void)
     if (s_ctrl_status != 0 && (int32_t)(xTaskGetTickCount() - s_ctrl_until) < 0) {
         switch (s_ctrl_status) {
         case CTRL_BUSY: return BTMIC_UI_BUSY;
-        case CTRL_DONE: return BTMIC_UI_DONE;
+        case CTRL_UNSURE: return BTMIC_UI_UNSURE;
+        case CTRL_DONE:
+            if (s_res && s_res_sess == s_ctrl_session) return s_res == OUT_KEPT ? BTMIC_UI_KEPT : BTMIC_UI_ERR;
+            return BTMIC_UI_DONE;
         case CTRL_FULL: return BTMIC_UI_FULL;
         default:        return BTMIC_UI_ERR;
         }

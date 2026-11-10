@@ -114,8 +114,18 @@ static void slide_side_down(void)                         // side button = previ
 static uint32_t voice_tick(bool first, bool note)
 {
     static int last_key = -1;
+    static int last_ui = -1, last_seq = -1;
     int ui = (int)btmic_ui_state();
-    int key = ui * 100 + btmic_pending() + (note ? 10000 : 0);
+    btmic_result_t res;
+    btmic_result(&res);
+    int key = ui * 100 + btmic_pending() + (note ? 10000 : 0) + (res.seq & 0x7F) * 100000;
+    if (first) { last_ui = ui; last_seq = res.seq; }    // nothing to announce for what was already there
+    if (!note && res.live && (ui != last_ui || res.seq != last_seq)) {
+        if (ui == BTMIC_UI_KEPT) beep_ok();
+        else if (ui == BTMIC_UI_ERR) beep_fail();
+    }
+    if (!note && ui == BTMIC_UI_UNSURE && last_ui != BTMIC_UI_UNSURE) beep_fail();
+    last_ui = ui; last_seq = res.seq;
     if (first || key != last_key) {
         last_key = key;
         lcd_draw_btrec(ui, note);
@@ -124,7 +134,12 @@ static uint32_t voice_tick(bool first, bool note)
 }
 static uint32_t whisper_tick(bool first) { return voice_tick(first, false); }
 static uint32_t note_tick(bool first)    { return voice_tick(first, true); }
-static int  voice_activity(void)         { return (int)btmic_ui_state() * 100 + btmic_pending(); }
+static int  voice_activity(void)
+{
+    btmic_result_t res;
+    btmic_result(&res);
+    return (int)btmic_ui_state() * 100 + btmic_pending() + (res.seq & 0x7F) * 100000;
+}
 static void whisper_front_down(void)     { btmic_start(false); }   // live: needs the Mac listening
 static void note_front_down(void)        { btmic_start(true); }    // stored on the stick
 static void voice_front_up(uint32_t held, bool is_long) { (void)held; (void)is_long; btmic_stop(); }
@@ -142,17 +157,43 @@ static void icon_wifi(int x, int y, uint16_t fg, uint16_t bg)       // three arc
     }
     lcd_fill_rect(x + 12, y + 22, x + 17, y + 27, fg);
 }
+// What the screen shows changes with the state, a new result, the picture and the "earlier take failed" note.
+static int wifi_key(int ui, const wifimic_result_t *r, bool line)
+{
+    return ui + 100 * (r->seq & 0xFF) + 100000 * (line ? 1 : 0) + 200000 * (r->prev_fail ? 1 : 0);
+}
 static uint32_t wifi_tick(bool first)
 {
-    static int last_key = -1;
-    int key = (int)wifimic_ui_state();
+    static int last_key = -1, last_ui = -1, last_seq = -1;
+    static bool last_prev_fail = false;
+    int ui = (int)wifimic_ui_state();
+    wifimic_result_t res;
+    wifimic_result(&res);
+    const uint8_t *bits;
+    int lw, lh;
+    int key = wifi_key(ui, &res, wifimic_line(&bits, &lw, &lh));
+    if (first) { last_ui = ui; last_seq = res.seq; last_prev_fail = res.prev_fail; }   // do not announce what was already there
+    if (ui != last_ui || res.seq != last_seq) {
+        if (ui == WIFIMIC_UI_KEPT) beep_ok();
+        else if (ui == WIFIMIC_UI_ERR || ui == WIFIMIC_UI_UNSURE) beep_fail();
+        else if (res.prev_fail && !last_prev_fail) beep_fail();    // an earlier take failed and its answer came late
+    }
+    last_ui = ui; last_seq = res.seq; last_prev_fail = res.prev_fail;
     if (first || key != last_key) {
         last_key = key;
-        lcd_draw_wifimic(key);
+        lcd_draw_wifimic(ui);
     }
     return 100;
 }
-static int  wifi_activity(void)          { return (int)wifimic_ui_state(); }
+static int  wifi_activity(void)
+{
+    wifimic_result_t res;
+    wifimic_result(&res);
+    const uint8_t *bits;
+    int lw, lh;
+    return wifi_key((int)wifimic_ui_state(), &res, wifimic_line(&bits, &lw, &lh));
+}
+static void wifi_leave(void)             { wifimic_wipe_line(); }
 static void wifi_enter(void)             { wifimic_enter(); }
 // One tap starts, the next tap stops and sends (like Ctrl+F12 with the USB microphone).
 static bool s_wifi_tap_stopped = false;       // this press ended a recording; it is not a long press
@@ -205,7 +246,7 @@ static const app_t app_diag = {
 static const app_t app_wifi = {
     .name = "WIFI", .name_zh = "Wi-Fi聽寫", .desc_zh = "經Wi-Fi貼到電腦", .color = COL_GREEN, .icon = icon_wifi,
     .flags = APP_NO_SLEEP,
-    .enter = wifi_enter, .tick = wifi_tick, .activity_key = wifi_activity,
+    .enter = wifi_enter, .leave = wifi_leave, .tick = wifi_tick, .activity_key = wifi_activity,
     .front_down = wifi_front_down, .front_up = wifi_front_up, .side_down = wifi_side_down,
 };
 

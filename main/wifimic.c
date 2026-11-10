@@ -1,6 +1,7 @@
 // Part of the launcher firmware; shared declarations are in vox_internal.h.
 #include "vox_internal.h"
 #include "wifimic.h"
+#include "stick_msg.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -30,6 +31,8 @@
 //   stick -> PC: u16 length, then one docs/BT-MIC.md frame (start / audio / end)
 //   PC -> stick: 4 bytes 'C', status, session lo, session hi
 //                (status as BT-MIC ctrl_rx: 1 BUSY, 2 DONE, 3 ERR, 5 PING)
+//                6 bytes 'R' (result + count of the day) and 'L' (first line as a picture), see
+//                stick_msg.h; the PC sends them only when byte 11 of our frames says we understand.
 // =========================================================================
 static const char *WTAG = "wifimic";
 
@@ -45,7 +48,11 @@ static const char *WTAG = "wifimic";
 #define BUSY_HOLD_MS      60000
 
 enum { TYPE_AUDIO = 1, TYPE_END = 2, TYPE_START = 3 };
-enum { CTRL_BUSY = 1, CTRL_DONE = 2, CTRL_ERR = 3, CTRL_PING = 5 };
+enum { CTRL_BUSY = 1, CTRL_DONE = 2, CTRL_ERR = 3, CTRL_PING = 5, CTRL_UNSURE = 0x20 };   // UNSURE: ours, never on the wire
+#define KEPT_HOLD_MS      5000
+#define FAIL_HOLD_MS      6000
+#define LINE_HOLD_MS      8000
+#define PREV_FAIL_MS      10000
 
 typedef struct {
     char     ssid[33];
@@ -64,6 +71,20 @@ static volatile bool     s_recording = false;
 static volatile uint8_t  s_ctrl = 0;
 static volatile TickType_t s_ctrl_until = 0;
 static volatile TickType_t s_last_ping = 0;
+// What the PC said about the last take (stick_msg.h). Text itself never reaches the stick in
+// any form but the optional picture of the first line, which lives in RAM only.
+static volatile uint8_t  s_res = 0;               // OUT_*, 0 = no result for s_session yet
+static volatile uint16_t s_res_count = 0;
+static volatile uint16_t s_res_sess = 0;
+static volatile uint8_t  s_res_seq = 0;           // changes with every new result (the screen redraws on it)
+static uint16_t          s_prev_session = 0;
+static volatile bool     s_prev_failed = false;   // the take before this one failed
+static volatile TickType_t s_prev_fail_until = 0;
+static volatile bool     s_take_flat = false;     // the last take was lying flat (muted)
+static uint8_t           s_line[LINE_MAX_W / 8 * LINE_MAX_H];
+static volatile uint8_t  s_line_w = 0, s_line_h = 0;
+static volatile bool     s_line_ok = false;
+static volatile TickType_t s_line_until = 0;
 static uint16_t          s_session = 0;
 static char              s_ap_ssid[33];
 static char              s_ap_pass[17];
@@ -372,6 +393,7 @@ static void fill_header(uint8_t *f, uint8_t type, uint16_t seq, int pred, int id
     f[6] = 1;                                  // codec: IMA ADPCM 16 kHz mono
     uint16_t p = (uint16_t)(int16_t)pred;
     f[8] = p & 0xFF; f[9] = p >> 8; f[10] = (uint8_t)idx;
+    f[11] = CAPS_RESULT | CAPS_LINE;           // what we understand back (stick_msg.h)
 }
 
 // ---- TCP to winvoice (plain lwIP sockets; the encryption step wraps these) ----------
@@ -440,7 +462,8 @@ static int net_recv(int fd, uint8_t *buf, size_t n, int timeout_ms)
 typedef struct {
     mbedtls_gcm_context tx, rx;
     uint64_t tx_n, rx_n;
-    uint8_t  buf[96];                        // partly received records from the PC
+    uint8_t  buf[768];                       // partly received records from the PC (up to 2 + 600 + 16)
+    uint8_t  pt[MSG_PLAIN_MAX];                 // one decrypted record
     size_t   have;
 } seclink_t;
 static seclink_t s_sec;
@@ -520,10 +543,62 @@ static bool send_frame(int sock, const uint8_t *f, size_t n)
     return net_send(sock, out, 2 + cl);
 }
 
-static void set_ctrl(uint8_t st)
+static void set_ctrl_hold(uint8_t st, uint32_t ms)
 {
     s_ctrl = st;
-    s_ctrl_until = xTaskGetTickCount() + pdMS_TO_TICKS(st == CTRL_BUSY ? BUSY_HOLD_MS : STATUS_HOLD_MS);
+    s_ctrl_until = xTaskGetTickCount() + pdMS_TO_TICKS(ms);
+}
+
+static void set_ctrl(uint8_t st)
+{
+    set_ctrl_hold(st, st == CTRL_BUSY ? BUSY_HOLD_MS : STATUS_HOLD_MS);
+}
+
+void wifimic_wipe_line(void)
+{
+    s_line_ok = false;
+    memset(s_line, 0, sizeof(s_line));
+}
+
+// One decrypted record from the PC. Unknown types are skipped (never a reason to drop the link).
+static void handle_record(const uint8_t *pt, size_t pl)
+{
+    TickType_t now = xTaskGetTickCount();
+    stick_result_t r;
+    stick_line_t l;
+    if (pl == 4 && pt[0] == 'C') {
+        uint8_t st = pt[1];
+        uint16_t sess = pt[2] | (pt[3] << 8);
+        s_last_ping = now;
+        if (st == CTRL_PING) return;
+        if (st != CTRL_BUSY && st != CTRL_DONE && st != CTRL_ERR) return;
+        if (sess != 0 && sess == s_res_sess && s_res) return;     // the 'R' already said how it went
+        if (sess == 0 || sess == s_session) set_ctrl(st);
+    } else if (stick_msg_result(pt, pl, &r)) {
+        s_last_ping = now;
+        if (r.session == s_session) {
+            s_res = r.outcome; s_res_count = r.count; s_res_sess = r.session;
+            s_prev_fail_until = s_prev_failed ? now + pdMS_TO_TICKS(PREV_FAIL_MS) : 0;
+            s_res_seq++;
+            if (r.outcome == OUT_KEPT) set_ctrl_hold(CTRL_DONE, KEPT_HOLD_MS);
+            else set_ctrl_hold(CTRL_ERR, FAIL_HOLD_MS);
+            ESP_LOGI(WTAG, "result %u for session %u, count %u", (unsigned)r.outcome, (unsigned)r.session, (unsigned)r.count);
+        } else if (r.session == s_prev_session && r.outcome != OUT_KEPT) {
+            s_prev_fail_until = now + pdMS_TO_TICKS(PREV_FAIL_MS);
+            s_res_seq++;
+        }
+    } else if (stick_msg_line(pt, pl, &l)) {
+        s_last_ping = now;
+        if (l.session == s_session && s_res_sess == s_session &&
+            (s_res == OUT_KEPT || s_res == OUT_NOT_PASTED)) {
+            s_line_ok = false;
+            memcpy(s_line, l.bits, (size_t)(l.w / 8) * l.h);
+            s_line_w = l.w; s_line_h = l.h;
+            s_line_until = now + pdMS_TO_TICKS(LINE_HOLD_MS);
+            if ((int32_t)(s_line_until - s_ctrl_until) > 0) s_ctrl_until = s_line_until;
+            s_line_ok = true;
+        }
+    }
 }
 
 // Reads whatever the PC sent; false when the connection is gone.
@@ -535,12 +610,13 @@ static bool poll_ctrl(int sock, int timeout_ms)
     for (;;) {                                 // one record = u16 length + ciphertext + tag
         if (s_sec.have < 2) break;
         size_t cl = s_sec.buf[0] | (s_sec.buf[1] << 8);
-        if (cl < 16 + 4 || cl > sizeof(s_sec.buf) - 2) return false;   // not something the PC sends
+        if (cl < 16 + 4 || cl > sizeof(s_sec.buf) - 2 || cl - 16 > MSG_PLAIN_MAX) return false;   // not something the PC sends
         if (s_sec.have < 2 + cl) break;
-        uint8_t iv[12] = {0}, pt[8];
+        uint8_t iv[12] = {0};
+        uint8_t *pt = s_sec.pt;
         memcpy(iv, &s_sec.rx_n, 8);
         size_t pl = cl - 16;
-        if (pl > sizeof(pt) ||
+        if (pl > MSG_PLAIN_MAX ||
             mbedtls_gcm_auth_decrypt(&s_sec.rx, pl, iv, sizeof(iv), s_sec.buf, 2,
                                      s_sec.buf + 2 + pl, 16, s_sec.buf + 2, pt) != 0) {
             ESP_LOGW(WTAG, "a record from the PC failed authentication");
@@ -549,12 +625,7 @@ static bool poll_ctrl(int sock, int timeout_ms)
         s_sec.rx_n++;
         memmove(s_sec.buf, s_sec.buf + 2 + cl, s_sec.have - (2 + cl));
         s_sec.have -= 2 + cl;
-        if (pl != 4 || pt[0] != 'C') continue;
-        uint8_t st = pt[1];
-        uint16_t sess = pt[2] | (pt[3] << 8);
-        s_last_ping = xTaskGetTickCount();
-        if (st == CTRL_PING) continue;
-        if (sess == 0 || sess == s_session) set_ctrl(st);
+        handle_record(pt, pl);
     }
     return true;
 }
@@ -572,9 +643,22 @@ static bool record_session(int sock)
     vox_adpcm_t st = {0, 0};
     uint16_t seq = 0;
     bool ok = true;
+    int audio_frames = 0, muted_frames = 0;
 
+    // A beep from the last result may still be playing: it resets the codec and the microphone
+    // registers are only back once it ends. Cut it short and discard what the microphone gave meanwhile.
+    beep_cancel();
+    for (int waited = 0; beep_busy() && waited < 30; waited++) btmic_pcm_read(pcm, SAMPLES_PER_FRAME);
+    btmic_pcm_read(pcm, SAMPLES_PER_FRAME);
+
+    s_prev_failed = s_res && s_res != OUT_KEPT && s_res_sess == s_session;
+    s_prev_session = s_session;
     s_session = (uint16_t)(s_session + 1) ? (uint16_t)(s_session + 1) : 1;
     s_ctrl = 0;
+    s_res = 0;
+    s_take_flat = false;
+    s_prev_fail_until = 0;
+    wifimic_wipe_line();
     fill_header(frame, TYPE_START, seq++, 0, 0);
     ok = send_frame(sock, frame, HEADER_LEN);
     while (ok && s_recording && seq < MAX_FRAMES) {
@@ -583,7 +667,8 @@ static bool record_session(int sock)
         // Same rule as the USB microphone: lying flat on the table = muted (when the flat-mute
         // setting is on), so a stick left on the desk does not dictate by accident. winvoice
         // sees a silent take and answers with an error instead of sending it to the cloud.
-        if (vox_config_flat_mute_enabled() && g_imu_mute) memset(pcm, 0, sizeof(pcm));
+        audio_frames++;
+        if (vox_config_flat_mute_enabled() && g_imu_mute) { memset(pcm, 0, sizeof(pcm)); muted_frames++; }
         for (int i = n; i < SAMPLES_PER_FRAME; i++) pcm[i] = 0;
         int pred0 = st.pred, idx0 = st.idx;
         uint8_t *data = frame + HEADER_LEN;
@@ -596,6 +681,7 @@ static bool record_session(int sock)
         ok = send_frame(sock, frame, FRAME_LEN);
     }
     s_recording = false;
+    s_take_flat = audio_frames > 0 && muted_frames * 10 >= audio_frames * 9;   // at least 90 % of it was flat
     if (ok) {
         fill_header(frame, TYPE_END, seq, 0, 0);   // TCP is reliable: one end frame is enough
         ok = send_frame(sock, frame, HEADER_LEN);
@@ -612,9 +698,16 @@ static void link_loop(void)
 
     int sock = -1;
     for (;;) {
+        // Waiting for the PC for too long: say so instead of leaving "transcribing" on the screen.
+        if (s_ctrl == CTRL_BUSY && (int32_t)(xTaskGetTickCount() - s_ctrl_until) >= 0) set_ctrl_hold(CTRL_UNSURE, FAIL_HOLD_MS);
+        if (s_line_ok && (int32_t)(xTaskGetTickCount() - s_line_until) >= 0) wifimic_wipe_line();
         if (!(xEventGroupGetBits(s_ev) & EV_GOT_IP)) {
             s_base = WIFIMIC_UI_WIFI;
-            if (sock >= 0) { close(sock); sock = -1; s_last_ping = 0; }
+            if (sock >= 0) {
+                close(sock); sock = -1; s_last_ping = 0;
+                if (s_ctrl == CTRL_BUSY) set_ctrl_hold(CTRL_UNSURE, FAIL_HOLD_MS);
+                wifimic_wipe_line();
+            }
         } else {
             if (sock < 0) {
                 s_base = WIFIMIC_UI_PEER;
@@ -644,7 +737,9 @@ static void link_loop(void)
                     close(sock);
                     sock = -1;
                     s_last_ping = 0;
+                    wifimic_wipe_line();
                     if (s_recording) { s_recording = false; set_ctrl(CTRL_ERR); }
+                    else if (s_ctrl == CTRL_BUSY) set_ctrl_hold(CTRL_UNSURE, FAIL_HOLD_MS);   // the answer may never come
                 }
                 s_base = (sock >= 0 && peer_alive()) ? WIFIMIC_UI_READY : WIFIMIC_UI_PEER;
                 continue;                      // poll_ctrl already waited
@@ -682,18 +777,37 @@ wifimic_ui_t wifimic_ui_state(void)
 {
     if (s_recording) return WIFIMIC_UI_REC;
     wifimic_ui_t b = s_base;
-    if (b == WIFIMIC_UI_READY || b == WIFIMIC_UI_PEER) {
-        if (s_ctrl && (int32_t)(xTaskGetTickCount() - s_ctrl_until) < 0) {
-            if (s_ctrl == CTRL_BUSY) return WIFIMIC_UI_BUSY;
-            if (s_ctrl == CTRL_DONE) return WIFIMIC_UI_DONE;
-            return WIFIMIC_UI_ERR;
-        }
+    bool live = s_ctrl && (int32_t)(xTaskGetTickCount() - s_ctrl_until) < 0;
+    if (live && s_ctrl == CTRL_UNSURE && (b == WIFIMIC_UI_READY || b == WIFIMIC_UI_PEER || b == WIFIMIC_UI_WIFI))
+        return WIFIMIC_UI_UNSURE;
+    if (live && (b == WIFIMIC_UI_READY || b == WIFIMIC_UI_PEER)) {
+        if (s_ctrl == CTRL_BUSY) return WIFIMIC_UI_BUSY;
+        if (s_ctrl == CTRL_DONE) return (s_res == OUT_KEPT && s_res_sess == s_session) ? WIFIMIC_UI_KEPT : WIFIMIC_UI_DONE;
+        return WIFIMIC_UI_ERR;
     }
     return b;
 }
 
+void wifimic_result(wifimic_result_t *r)
+{
+    bool mine = s_res && s_res_sess == s_session;
+    r->outcome   = mine ? s_res : 0;
+    r->count     = mine ? s_res_count : 0;
+    r->flat      = s_take_flat;
+    r->prev_fail = s_prev_fail_until && (int32_t)(xTaskGetTickCount() - s_prev_fail_until) < 0;
+    r->seq       = s_res_seq;
+}
+
+bool wifimic_line(const uint8_t **bits, int *w, int *h)
+{
+    if (!s_line_ok || (int32_t)(xTaskGetTickCount() - s_line_until) >= 0) return false;
+    *bits = s_line; *w = s_line_w; *h = s_line_h;
+    return true;
+}
+
 bool wifimic_start(void)
 {
+    beep_cancel();                             // a result beep must not hold up the next take
     if (s_base != WIFIMIC_UI_READY || s_recording) return false;
     // Lying flat = not listening (same rule as the USB microphone, when flat-mute is on).
     if (vox_config_flat_mute_enabled() && g_imu_mute) { beep_play(2); return false; }

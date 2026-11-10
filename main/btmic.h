@@ -16,7 +16,16 @@ typedef enum {
     BTMIC_UI_REC_OFF,      // recording to flash (no Mac in reach)
     BTMIC_UI_SYNC,         // uploading stored recordings
     BTMIC_UI_FULL,         // no free slot for an offline recording
+    BTMIC_UI_KEPT,         // the Mac wrote the text down (count of the day: btmic_result)
+    BTMIC_UI_UNSURE,       // a live take got no answer: check the Mac
 } btmic_ui_t;
+
+typedef struct {
+    uint8_t  outcome;      // OUT_* of stick_msg.h, 0 = the Mac did not say
+    uint16_t count;        // takes written down today, as counted by the Mac
+    bool     live;         // about a live take (stored recordings do not beep)
+    uint8_t  seq;          // changes whenever a new result arrives
+} btmic_result_t;
 
 // Supplies mono 16 kHz int16 samples (blocking). Returns the number of samples
 // read, or a negative value on error.
@@ -54,3 +63,4 @@ bool       btmic_start(bool offline); // live (needs the Mac listening) or store
 void       btmic_stop(void);
 bool       btmic_recording(void);
 btmic_ui_t btmic_ui_state(void);
+void       btmic_result(btmic_result_t *r);

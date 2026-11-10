@@ -166,6 +166,10 @@ extern const app_t app_timer;
 void codec_mic_regs(void);
 extern volatile int g_beep_dbg;   // 0 never, 1 codec not ready, 2 tx channel failed, 3 enable failed, 4 played
 void beep_play(int count);        // short beeps on the speaker (runs in its own task)
+void beep_ok(void);               // rising pair: the take was written down
+void beep_fail(void);             // two low beeps: it did not work
+bool beep_busy(void);             // a beep is still playing (the microphone registers are not back yet)
+void beep_cancel(void);           // cut the beep short; the task still restores the microphone registers
 void pmic_speaker(bool on);       // speaker amplifier enable
 extern volatile uint32_t g_imu_flips;
 extern const app_t app_slide;
@@ -224,6 +228,7 @@ extern volatile uint32_t g_lcd_contended;
 extern volatile uint32_t g_lcd_wait_max_ms;
 esp_err_t lcd_init(void);
 void lcd_fill_rect(int x0, int y0, int x1, int y1, uint16_t rgb565);
+void lcd_draw_mono(int x, int y, int w, int h, const uint8_t *bits, uint16_t fg, uint16_t bg);
 extern volatile bool g_bar_dirty;
 void lcd_clear(uint16_t rgb565);
 void lcd_status(uint16_t rgb565);

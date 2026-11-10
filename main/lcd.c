@@ -185,6 +185,25 @@ void lcd_fill_rect(int x0, int y0, int x1, int y1, uint16_t rgb565)
     xSemaphoreGive(g_lcd_spi_mu);
 }
 
+// 1-bit picture (rows of w/8 bytes, most significant bit = leftmost pixel, 1 = foreground).
+void lcd_draw_mono(int x, int y, int w, int h, const uint8_t *bits, uint16_t fg, uint16_t bg)
+{
+    if (!g_lcd || !bits || w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > LCD_W || y + h > LCD_H) return;
+    uint16_t f = lcd_swap_rgb565(fg), b = lcd_swap_rgb565(bg);
+    int stride = (w + 7) / 8;
+    lcd_spi_lock();
+    for (int r0 = 0; r0 < h; r0 += LCD_BLK_ROWS) {
+        int n = h - r0 < LCD_BLK_ROWS ? h - r0 : LCD_BLK_ROWS;
+        uint16_t *line = g_lcd_line[g_lcd_line_sel ^= 1];
+        for (int r = 0; r < n; r++)
+            for (int c = 0; c < w; c++)
+                line[r * w + c] = (bits[(r0 + r) * stride + c / 8] >> (7 - (c & 7))) & 1 ? f : b;
+        esp_lcd_panel_draw_bitmap(g_lcd, x, y + r0, x + w, y + r0 + n, line);
+    }
+    lcd_flush();
+    xSemaphoreGive(g_lcd_spi_mu);
+}
+
 volatile bool g_bar_dirty = true;         // status bar needs repainting
 void lcd_clear(uint16_t rgb565)
 {

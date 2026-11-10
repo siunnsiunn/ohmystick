@@ -1,5 +1,6 @@
 // Part of the launcher firmware; shared declarations are in vox_internal.h.
 #include "vox_internal.h"
+#include "stick_msg.h"
 
 // Launcher: a two-column grid, every app on one page (up to eight), the selected
 // app's description in a strip at the bottom.
@@ -81,6 +82,40 @@ void ui_clear(uint16_t c) { lcd_clear(c); }
 int  ui_text_width(const char *s, int scale) { return lcd_text_width(s, scale); }
 void ui_text(int x, int y, const char *s, int scale, uint16_t c) { lcd_draw_text(x, y, s, scale, c); }
 
+// ---- "written down" feedback shared by the voice screens (docs/BT-MIC.md, stick_msg.h) ----
+// Green tick, big "written down", how many today; optionally the first line of the text as a small
+// picture (Wi-Fi only, gone after a few seconds), and a note that the take before it failed.
+static void draw_kept(int count, const uint8_t *bits, int w, int h, const char *foot, bool prev_fail)
+{
+    lcd_draw_thick_line(45, 62, 61, 78, 7, COL_GREEN);
+    lcd_draw_thick_line(61, 78, 91, 46, 7, COL_GREEN);
+    zh_center(92, "已記下", COL_GREEN, 3);
+    if (count > 0) {
+        char s[24];
+        snprintf(s, sizeof(s), "今天第%d筆", count > 999 ? 999 : count);
+        zh_center(140, s, COL_WHITE, 2);
+    }
+    if (bits && w > 0 && h > 0) {
+        lcd_fill_rect(8, 178, LCD_W - 8, 179, COL_LIGHT_GRAY);
+        lcd_draw_mono((LCD_W - w) / 2, 184, w, h, bits, COL_WHITE, COL_BLACK);
+    } else if (foot && foot[0]) {
+        zh_center(210, foot, COL_LIGHT_GRAY, 1);
+    }
+    if (prev_fail) zh_center(222, "上一筆失敗", COL_RED, 1);
+}
+
+// Why a take did not end up as text: what to show, in what colour, and the one-line hint.
+// flat = the stick itself knows it lay on the table, which beats whatever reason the PC gave.
+static void fail_words(int outcome, bool flat, const char **word, uint16_t *col, int *scale, const char **hint)
+{
+    if (flat && outcome != OUT_KEPT)      { *word = "平放靜音"; *col = COL_ORANGE; *scale = 2; *hint = "平放時不錄音"; }
+    else if (outcome == OUT_SILENT || outcome == OUT_EMPTY)
+                                          { *word = "沒聽到";   *col = COL_RED;    *scale = 3; *hint = "請再說一次"; }
+    else if (outcome == OUT_FAILED)       { *word = "轉寫失敗"; *col = COL_RED;    *scale = 2; *hint = "未貼上 請再說一次"; }
+    else if (outcome == OUT_NOT_PASTED)   { *word = "未貼上";   *col = COL_ORANGE; *scale = 3; *hint = "請手動貼上"; }
+    else                                  { *word = "失敗";     *col = COL_RED;    *scale = 3; *hint = "沒聽到內容 請再說一次"; }
+}
+
 // Voice screens (WHISPER, NOTE): one big word for the state (see btmic_ui_t), plus how many
 // recordings are waiting on the stick.
 void lcd_draw_btrec(int ui, bool note)
@@ -96,6 +131,8 @@ void lcd_draw_btrec(int ui, bool note)
         { "錄音中", COL_RED,    "",                     "放開即存檔" },
         { "傳送中", COL_CYAN,   "",                     "正在傳到電腦" },
         { "已滿",   COL_RED,    "",                     "請連線傳送筆記" },
+        { "已記下", COL_GREEN,  "",                     "已存入收件夾" },
+        { "未確認", COL_ORANGE, "請看電腦",             "請稍後再試" },
     };
     if (!g_lcd) return;
     if (ui < 0 || ui >= (int)(sizeof(k) / sizeof(k[0]))) ui = 0;
@@ -107,10 +144,21 @@ void lcd_draw_btrec(int ui, bool note)
         wcol = ui == BTMIC_UI_READY ? COL_CYAN : COL_ORANGE;
     }
     const char *hint = note ? k[ui].stored : k[ui].live;
+    int wscale = 3;
+    btmic_result_t res = {0};
+    btmic_result(&res);
     xSemaphoreTake(g_pres_lcd_mu, portMAX_DELAY);
     lcd_clear(COL_BLACK);
+    if (ui == BTMIC_UI_KEPT) {
+        draw_kept(res.count, NULL, 0, 0, note ? NULL : "", false);
+        if (note) zh_center(210, k[ui].stored, COL_LIGHT_GRAY, 1);
+        statusbar_paint_if_dirty();
+        xSemaphoreGive(g_pres_lcd_mu);
+        return;
+    }
+    if (ui == BTMIC_UI_ERR && !note && res.outcome) fail_words(res.outcome, false, &word, &wcol, &wscale, &hint);
     zh_center(34, note ? "語音筆記" : "即時聽寫", COL_LIGHT_GRAY, 2);
-    zh_center((LCD_H - 36) / 2, word, wcol, 3);
+    zh_center(wscale == 3 ? (LCD_H - 36) / 2 : (LCD_H - 24) / 2, word, wcol, wscale);
     if (note && pending > 0 && ui != BTMIC_UI_REC_OFF && ui != BTMIC_UI_REC) {
         char s[24];
         snprintf(s, sizeof(s), "待傳 %d 筆", pending % 100);
@@ -135,15 +183,32 @@ void lcd_draw_wifimic(int ui)
         [WIFIMIC_UI_BUSY]    = { "轉寫中", COL_YELLOW, "請稍候" },
         [WIFIMIC_UI_DONE]    = { "完成",   COL_GREEN,  "" },
         [WIFIMIC_UI_ERR]     = { "失敗",   COL_RED,    "沒聽到內容 請再說一次" },
+        [WIFIMIC_UI_KEPT]    = { "已記下", COL_GREEN,  "" },
+        [WIFIMIC_UI_UNSURE]  = { "未確認", COL_ORANGE, "請看電腦" },
     };
     if (!g_lcd) return;
     if (ui < 0 || ui >= (int)(sizeof(k) / sizeof(k[0]))) ui = 0;
     char a[40], b[40];
     wifimic_detail(a, sizeof(a), b, sizeof(b));
+    wifimic_result_t res;
+    wifimic_result(&res);
+    const char *word = k[ui].word, *hint = k[ui].hint;
+    uint16_t wcol = k[ui].col;
+    int wscale = 3;
+    if (ui == WIFIMIC_UI_ERR) fail_words(res.outcome, res.flat, &word, &wcol, &wscale, &hint);
     xSemaphoreTake(g_pres_lcd_mu, portMAX_DELAY);
     lcd_clear(COL_BLACK);
+    if (ui == WIFIMIC_UI_KEPT) {                    // no title, no addresses: only "written down"
+        const uint8_t *bits = NULL;
+        int w = 0, h = 0;
+        if (!wifimic_line(&bits, &w, &h)) bits = NULL;
+        draw_kept(res.count, bits, w, h, NULL, res.prev_fail);
+        statusbar_paint_if_dirty();
+        xSemaphoreGive(g_pres_lcd_mu);
+        return;
+    }
     zh_center(34, "Wi-Fi聽寫", COL_LIGHT_GRAY, 2);
-    zh_center(ui == WIFIMIC_UI_SETUP ? 66 : (LCD_H - 36) / 2, k[ui].word, k[ui].col, 3);
+    zh_center(ui == WIFIMIC_UI_SETUP ? 66 : (wscale == 3 ? (LCD_H - 36) / 2 : (LCD_H - 24) / 2), word, wcol, wscale);
     if (ui == WIFIMIC_UI_SETUP) {                   // hotspot name and password, large enough to type
         zh_center(112, a, COL_WHITE, 1);
         char l1[9] = {0}, l2[9] = {0};                // the 16-character hotspot password, 8 + 8
@@ -156,9 +221,10 @@ void lcd_draw_wifimic(int ui)
         zh_center(160, a, COL_LIGHT_GRAY, 1);
         zh_center(176, b, COL_LIGHT_GRAY, 1);
     }
-    zh_center(196, k[ui].hint, COL_LIGHT_GRAY, 1);
+    zh_center(196, hint, COL_LIGHT_GRAY, 1);
     if (ui == WIFIMIC_UI_WIFI || ui == WIFIMIC_UI_TAILNET || ui == WIFIMIC_UI_PEER)
         zh_center(214, "長按前鍵3秒 重新設定", COL_LIGHT_GRAY, 1);
+    if (ui == WIFIMIC_UI_READY && res.prev_fail) zh_center(222, "上一筆失敗", COL_RED, 1);
     statusbar_paint_if_dirty();
     xSemaphoreGive(g_pres_lcd_mu);
 }
