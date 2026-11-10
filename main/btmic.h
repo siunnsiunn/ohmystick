@@ -24,6 +24,7 @@ typedef struct {
     uint8_t  outcome;      // OUT_* of stick_msg.h, 0 = the Mac did not say
     uint16_t count;        // takes written down today, as counted by the Mac
     bool     live;         // about a live take (stored recordings do not beep)
+    bool     flat;         // the live take was recorded lying flat (muted)
     uint8_t  seq;          // changes whenever a new result arrives
 } btmic_result_t;
 

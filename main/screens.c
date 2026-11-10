@@ -156,7 +156,10 @@ void lcd_draw_btrec(int ui, bool note)
         xSemaphoreGive(g_pres_lcd_mu);
         return;
     }
-    if (ui == BTMIC_UI_ERR && !note && res.outcome) fail_words(res.outcome, false, &word, &wcol, &wscale, &hint);
+    if (ui == BTMIC_UI_ERR && !note && res.outcome) fail_words(res.outcome, res.flat, &word, &wcol, &wscale, &hint);
+    if (!note && ui == BTMIC_UI_REC && vox_flat_muted()) {       // put down during a take: it keeps going, but says so
+        word = "平放中"; wcol = COL_ORANGE; hint = "目前沒收音";
+    }
     if (!note && ui == BTMIC_UI_READY && vox_flat_muted()) {     // say it before the first press, not after a take
         word = "平放靜音"; wcol = COL_ORANGE; wscale = 2; hint = "平放時不錄音";
     }
@@ -199,6 +202,9 @@ void lcd_draw_wifimic(int ui)
     uint16_t wcol = k[ui].col;
     int wscale = 3;
     if (ui == WIFIMIC_UI_ERR) fail_words(res.outcome, res.flat, &word, &wcol, &wscale, &hint);
+    if (ui == WIFIMIC_UI_REC && vox_flat_muted()) {              // put down during a take: it keeps going, but says so
+        word = "平放中"; wcol = COL_ORANGE; hint = "目前沒收音";
+    }
     if (ui == WIFIMIC_UI_READY && vox_flat_muted()) {            // say it before the first press, not after a take
         word = "平放靜音"; wcol = COL_ORANGE; wscale = 2; hint = "平放時不錄音";
     }

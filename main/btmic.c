@@ -2,6 +2,8 @@
 #include "esp_random.h"
 #include "inbox.h"
 #include "stick_msg.h"
+#include "vox_config.h"
+extern volatile bool g_imu_mute;                   // imu.c: lying flat on the table
 
 void beep_cancel(void);   // beep.c (also declared in vox_internal.h): cut a result beep short before recording
 bool beep_busy(void);     // beep.c: the beep task has not put the microphone registers back yet
@@ -74,6 +76,7 @@ static volatile uint16_t s_res_count = 0;
 static volatile uint16_t s_res_sess = 0;
 static volatile uint8_t  s_res_seq = 0;
 static volatile uint16_t s_live_sess = 0;          // session of the last live take, 0 = none waiting or it was a stored one
+static volatile bool     s_take_flat = false;      // the last live take was lying flat (muted)
 static volatile bool     s_live_wait = false;      // a live take was sent and no DONE/ERR has come back
 static TickType_t        s_live_wait_until = 0;
 static volatile uint16_t s_retry_sess = 0;         // Mac asked for this session to be sent again
@@ -315,6 +318,7 @@ static void record_session(void)
     vox_adpcm_t st = {0, 0};
     uint16_t seq = 0;
     int dropped = 0;
+    int live_frames = 0, flat_frames = 0;
 
     // A beep from the last result may still be playing; the microphone registers are only back once
     // it ends. Cut it short and throw away what the microphone gave meanwhile.
@@ -340,6 +344,12 @@ static void record_session(void)
         int n = s_reader ? s_reader(pcm, SAMPLES_PER_FRAME) : -1;
         if (n < 0) { ESP_LOGW(TAG, "mic read failed"); break; }
         for (int i = n; i < SAMPLES_PER_FRAME; i++) pcm[i] = 0;
+        // Live dictation follows the same rule as the USB microphone and the Wi-Fi app: lying flat = muted.
+        // A stored note (NOTE) is not muted: putting the stick on the desk to record a meeting is a normal use.
+        if (!off) {
+            live_frames++;
+            if (vox_config_flat_mute_enabled() && g_imu_mute) { memset(pcm, 0, sizeof(pcm)); flat_frames++; }
+        }
         int pred0 = st.pred, idx0 = st.idx;
         uint8_t *data = frame + HEADER_LEN;
         for (int i = 0; i < SAMPLES_PER_FRAME / 2; i++) {
@@ -357,6 +367,7 @@ static void record_session(void)
     }
     s_recording = false;
     vox_crumb = 12;
+    if (!off) s_take_flat = live_frames > 0 && flat_frames * 10 >= live_frames * 9;   // at least 90 % of it was flat
 
     if (off) {
         bool ok = inbox_finish();
@@ -506,6 +517,7 @@ void btmic_result(btmic_result_t *r)
     r->outcome = mine ? s_res : 0;
     r->count   = mine ? s_res_count : 0;
     r->live    = mine && s_res_sess == s_live_sess;
+    r->flat    = s_take_flat;
     r->seq     = s_res_seq;
 }
 

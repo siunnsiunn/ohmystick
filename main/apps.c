@@ -110,6 +110,19 @@ static void slide_side_down(void)                         // side button = previ
     if (!ble_presenter_send_key(HID_KEY_LEFT_ARROW)) hid_send_tap(0, HID_KEY_LEFT_ARROW);
 }
 
+// Put down while a take is running: the screen already says so; one short beep as well, once the
+// stick has been flat for half a second (the sensor flickers while it is being put down).
+// The take is muted while flat (same rule as the USB microphone) and carries on when picked up.
+static void flat_warn(bool recording)
+{
+    static TickType_t since = 0;
+    static bool warned = false;
+    if (!(recording && vox_flat_muted())) { since = 0; warned = false; return; }
+    TickType_t now = xTaskGetTickCount();
+    if (!since) since = now ? now : 1;
+    if (!warned && (int32_t)(now - since) >= (int32_t)pdMS_TO_TICKS(500)) { warned = true; beep_play(1); }
+}
+
 // ---- WHISPER / NOTE: hold the front button and talk ------------------------------
 static uint32_t voice_tick(bool first, bool note)
 {
@@ -125,6 +138,7 @@ static uint32_t voice_tick(bool first, bool note)
         else if (ui == BTMIC_UI_ERR) beep_fail();
     }
     if (!note && ui == BTMIC_UI_UNSURE && last_ui != BTMIC_UI_UNSURE) beep_fail();
+    if (!note) flat_warn(ui == BTMIC_UI_REC);
     last_ui = ui; last_seq = res.seq;
     if (first || key != last_key) {
         last_key = key;
@@ -183,6 +197,7 @@ static uint32_t wifi_tick(bool first)
         else if (res.prev_fail && !last_prev_fail) beep_fail();    // an earlier take failed and its answer came late
     }
     last_ui = ui; last_seq = res.seq; last_prev_fail = res.prev_fail;
+    flat_warn(ui == WIFIMIC_UI_REC);
     if (first || key != last_key) {
         last_key = key;
         lcd_draw_wifimic(ui);
