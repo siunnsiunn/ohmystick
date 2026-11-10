@@ -163,3 +163,25 @@ tools/btmic/uninstall-agent.sh   # 移除
 - 斷線不再中止離線（NOTE）錄音。
 - Mac 端：轉寫逾時 180 秒（`BTMIC_TIMEOUT`）；預設不連 Hugging Face（`HF_HUB_OFFLINE=1`，要下載新模型時設 `BTMIC_ONLINE=1`）；暫存的音檔與文字用完直接刪除，不進垃圾桶；記錄只寫字數，要全文設 `BTMIC_LOG_TEXT=1`；存不進 `~/btmic-inbox.md` 時不回 DONE，錄音留在 Stick；單次錄音上限 70 秒。
 - 已知與計畫：BLE 配對目前仍是 Just Works（只要求加密）。**未驗證的配對可被附近裝置取得連線**，修正方案（只開 60 秒配對窗口並要求配對碼）待決定後實作。
+
+## v1.4 變更（「已記下」回饋）
+
+錄完一筆後，電腦（winvoice）或 Mac（btmic）告訴 Stick 這一筆的結果，Stick 才能明確顯示「已記下」或失敗原因，不必讓人去看電腦。
+Wi-Fi 與藍牙兩條路都適用；舊韌體、舊電腦端並存時行為不變。
+
+**能力位元（Stick → 電腦）**：音訊幀標頭第 11 位元組（原本「保留 = 0」）改成 `caps`。bit0 = 看得懂 `R`，bit1 = 看得懂 `L`。每一幀（開始、音訊、結束）都帶。電腦端看到對應位元才送該類訊息；舊韌體送 0，所以舊韌體永遠只收到舊的 `C` 狀態。兩個電腦端都不讀第 11 位元組，所以新韌體配舊電腦端也沒事。
+
+**`R` 結果（電腦 → Stick），固定 6 位元組，小端序**：`'R'`、outcome、session（u16）、count（u16）。
+outcome：1 KEPT（文字已貼上或存進收件夾）、2 SILENT（太短或太小聲，沒送去辨識）、3 FAILED（辨識或網路錯誤）、4 EMPTY（辨識結果空白或被當成幻聽丟掉）、5 NOT_PASTED（有文字但沒貼成功）。
+count = 處理完這一筆後「這台電腦今天」的筆數（只有 KEPT 才加一，上限顯示 999）。順序固定：`R`、（`L`）、舊的 `C` DONE／ERR（KEPT、NOT_PASTED 送 DONE，其餘送 ERR，給舊流程用）。
+
+**`L` 開頭一行（電腦 → Stick，只走 Wi-Fi，預設關閉）**：`'L'`、session（u16）、w（8–128，8 的倍數）、h（1–32）、flags = 0，後面是逐列的 1 位元圖（每列 w/8 位元組，最左邊的像素在最高位元，1 = 亮）。
+只在 caps bit1 = 1 且 outcome 是 KEPT 或 NOT_PASTED 時送。Stick 只放在 RAM、8 秒後清除，不寫快閃記憶體。藍牙不送（配對強度較低、單次寫入受 MTU 限制）。這是病歷文字的片段，所以預設關閉：Mac 用 `BTMIC_STICK_PREVIEW=1`，Windows 用 `winvoice.ini` 的 `stick_preview = true`。
+
+**長度**：電腦 → Stick 的單筆明文永遠不超過 600 位元組；舊韌體的上限是 8 位元組（`R` 剛好放得下，`L` 不行，所以 `L` 一定要靠 caps 把關，否則舊韌體會當成驗證失敗而斷線）。
+
+**計數**：由電腦端決定（Stick 沒有時鐘、會重開機，也只有電腦知道文字有沒有貼出去）。「今天」以電腦本機時間減去 4 小時（Mac：`BTMIC_DAY_START`，Windows：`day_start_hour`）後的日期為準，夜間急診算同一個工作日。檔案只存日期和整數：Mac `~/.btmic-count`（0600），Windows `%LOCALAPPDATA%\winvoice\count.json`。兩台電腦各算各的。
+
+**Wi-Fi 加密計數器**：每多送一筆記錄就多用一個 nonce，「計數加一」與「寫進連線」必須在同一把鎖內完成，否則送出順序和 nonce 對不上，Stick 會驗證失敗並斷線。
+
+**Stick 端顯示**：已記下（打勾＋今天第 N 筆＋上揚提示音）、沒聽到、轉寫失敗、未貼上、平放靜音（Stick 自己判斷）、未確認（等不到結果，或等結果時斷線；不確定有沒有記下，請看電腦）、上一筆失敗（連錄兩筆時提醒）。藍牙補傳（NOTE）不響。實作在 `main/stick_msg.h`、`wifimic.c`、`btmic.c`、`screens.c`。

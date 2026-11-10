@@ -75,3 +75,11 @@ Stick 也可以連到 Mac 的 btmic，用 Mac 上的本機 Whisper 辨識後貼�
 btmic 只接受來自本機、私有區網（10/8、172.16/12、192.168/16）和 Tailscale（100.64/10）的連線，之後還要通過配對密碼才算數。
 
 驗證程式本身（不需要 Stick、藍牙或網路）：`btmic wifi-selftest`，會在本機回送測試握手、加密、錯誤密碼被拒、DONE 回覆。
+
+## Mac 端的「已記下」回饋
+
+Mac 的 btmic 也會在處理完之後告訴 Stick 結果（藍牙即時聽寫、Wi-Fi、NOTE 補傳都有；NOTE 補傳不響）。
+筆數存在 `~/.btmic-count`（只有日期和數字，0600），`BTMIC_DAY_START`（預設 4）決定一天從幾點開始。
+`BTMIC_STICK_PREVIEW=1` 讓 Wi-Fi 的錄音多顯示那一筆的開頭一行（小圖，8 秒後清除）；預設關閉，因為那是病歷文字。
+`btmic wifi-selftest` 會一併檢查這些訊息（`BTMIC_SELFTEST_PIC=1` 會把小圖印成字元畫面）。
+協定見 `docs/BT-MIC.md` 的 v1.4。

@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import array
 import configparser
+import datetime
 import hashlib
 import hmac
 import io
@@ -80,6 +81,9 @@ DEFAULTS = {
     "wifi_port": "47100",
     "wifi_allow": "192.168.0.0/16, 100.64.0.0/10",
     "wifi_key": "",
+    "day_start_hour": "4",
+    "stick_preview": "false",
+    "preview_font": "C:/Windows/Fonts/msjh.ttc",
 }
 
 
@@ -115,6 +119,9 @@ class Config:
         self.wifi_allow = [ipaddress.ip_network(n.strip(), strict=False)
                            for n in s.get("wifi_allow").split(",") if n.strip()]
         self.wifi_key = s.get("wifi_key").strip()
+        self.day_start_hour = max(0, min(s.getint("day_start_hour"), 12))
+        self.stick_preview = s.getboolean("stick_preview")
+        self.preview_font = s.get("preview_font").strip()
         if self.backend == "short":
             # The short-audio API rejects anything over 60 s.
             self.max_seconds = min(self.max_seconds, 58)
@@ -404,6 +411,100 @@ ADPCM_INDEX = (-1, -1, -1, -1, 2, 4, 6, 8) * 2
 FRAME_AUDIO, FRAME_END, FRAME_START = 1, 2, 3
 CTRL_BUSY, CTRL_DONE, CTRL_ERR, CTRL_PING = 1, 2, 3, 5
 
+# What the stick is told after a take (docs/BT-MIC.md v1.4, main/stick_msg.h). It announces what it
+# understands in byte 11 of every frame (caps); an old stick sends 0 and only ever gets the CTRL status.
+CAPS_RESULT, CAPS_LINE = 0x01, 0x02
+OUT_KEPT, OUT_SILENT, OUT_FAILED, OUT_EMPTY, OUT_NOT_PASTED = 1, 2, 3, 4, 5
+
+
+def control_record(status: int, session: int) -> bytes:
+    return b"C" + bytes([status, session & 0xFF, (session >> 8) & 0xFF])
+
+
+def result_record(outcome: int, session: int, count: int) -> bytes:
+    """'R', outcome, session, count: always 6 bytes (older firmware reads at most 8)."""
+    return struct.pack("<BBHH", 0x52, outcome, session & 0xFFFF, max(0, min(count, 999)))
+
+
+def line_record(session: int, w: int, h: int, bits: bytes) -> bytes | None:
+    """'L', session, w, h, flags = 0, then h rows of w/8 bytes (leftmost pixel = top bit); None if it breaks the rules."""
+    if not (8 <= w <= 128 and w % 8 == 0 and 1 <= h <= 32 and len(bits) == w // 8 * h):
+        return None
+    return struct.pack("<BHBBB", 0x4C, session & 0xFFFF, w, h, 0) + bits
+
+
+def reply_records(caps: int, outcome: int | None, session: int, count: int,
+                  line: bytes | None, legacy: int | None) -> list[bytes]:
+    """In wire order: 'R', 'L' (only for a written or unpasted take), then the old-style status."""
+    out: list[bytes] = []
+    if caps & CAPS_RESULT and outcome is not None:
+        out.append(result_record(outcome, session, count))
+        if caps & CAPS_LINE and line and outcome in (OUT_KEPT, OUT_NOT_PASTED):
+            out.append(line)
+    if legacy is not None:
+        out.append(control_record(legacy, session))
+    return out
+
+
+class DayCounter:
+    """Takes written down today. The day starts at start_hour (default 4 am) so a night shift stays one day.
+    Only a date and a number are stored, never any text."""
+
+    def __init__(self, path: str | None = None, start_hour: int = 4, now=None):
+        if path is None:
+            base = os.environ.get("LOCALAPPDATA")
+            path = (os.path.join(base, "winvoice", "count.json") if base
+                    else os.path.join(os.path.expanduser("~"), ".winvoice-count.json"))
+        self.path, self.start_hour = path, start_hour
+        self.now = now or datetime.datetime.now
+        self._lock = threading.Lock()
+
+    def _today(self) -> str:
+        return (self.now() - datetime.timedelta(hours=self.start_hour)).strftime("%Y-%m-%d")
+
+    def current(self) -> int:
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                d = json.load(f)
+            if d.get("day") == self._today() and isinstance(d.get("n"), int) and d["n"] >= 0:
+                return d["n"]
+        except (OSError, ValueError, AttributeError):
+            pass  # missing or damaged file: start again from 0
+        return 0
+
+    def bump(self) -> int:
+        with self._lock:
+            n = self.current() + 1
+            try:
+                os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+                tmp = self.path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump({"day": self._today(), "n": n}, f)
+                os.replace(tmp, self.path)
+            except OSError as e:
+                log.warning("cannot write the day count: %s", e)
+            return n
+
+
+def render_line(text: str, font_path: str) -> bytes | None:
+    """First line of the text as a 128 x 16 one-bit picture for the stick's 'L' record (256 bytes).
+    Optional: needs Pillow (py -m pip install pillow) and a CJK font; drawn in memory, never saved."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+        font = ImageFont.truetype(font_path, 13)
+    except Exception as e:  # no Pillow or no such font: the stick simply shows no text line
+        log.warning("stick_preview is on but the picture cannot be drawn: %s", e)
+        return None
+    first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    if not first:
+        return None
+    img = Image.new("1", (128, 16), 0)
+    draw = ImageDraw.Draw(img)
+    while len(first) > 1 and draw.textlength(first, font=font) > 128:
+        first = first[:-1]
+    draw.text((0, 1), first, font=font, fill=1)
+    return img.tobytes()  # rows top to bottom, 16 bytes each, leftmost pixel in the top bit
+
 
 def adpcm_decode(data: bytes, pred: int, idx: int) -> bytes:
     """IMA ADPCM, low nibble first, as main/btmic.c encodes it."""
@@ -520,16 +621,19 @@ class StickServer:
         alive = threading.Event()
         alive.set()
 
-        def send_ctrl(status: int, session: int) -> None:
+        def send_records(records: list[bytes]) -> None:
             nonlocal tx_n
             try:
-                with lock:
-                    hdr = struct.pack("<H", 4 + 16)
-                    msg = b"C" + bytes([status, session & 0xFF, (session >> 8) & 0xFF])
-                    conn.sendall(hdr + tx.encrypt(struct.pack("<QI", tx_n, 0), msg, hdr))
-                    tx_n += 1
+                with lock:  # counting the nonce and writing stay together: wire order = counter order
+                    for msg in records:
+                        hdr = struct.pack("<H", len(msg) + 16)
+                        conn.sendall(hdr + tx.encrypt(struct.pack("<QI", tx_n, 0), msg, hdr))
+                        tx_n += 1
             except OSError:
                 alive.clear()
+
+        def send_ctrl(status: int, session: int) -> None:
+            send_records([control_record(status, session)])
 
         def pinger() -> None:
             while alive.is_set():
@@ -538,6 +642,7 @@ class StickServer:
 
         threading.Thread(target=pinger, daemon=True).start()
         session, pcm, expect, lost, t_start = None, bytearray(), 0, 0, 0.0
+        caps = 0
         try:
             conn.settimeout(30)  # the stick only talks while recording; pings keep TCP alive
             while alive.is_set():
@@ -563,6 +668,8 @@ class StickServer:
                 if len(frame) < 12:
                     break
                 ver, ftype, sess, seq, codec, flags, pred, idx = struct.unpack_from("<BBHHBBhB", frame)
+                if frame[11]:
+                    caps = frame[11]
                 if ftype == FRAME_START:
                     session, pcm, expect, lost, t_start = sess, bytearray(), 1, 0, time.monotonic()
                 elif ftype == FRAME_AUDIO and sess == session:
@@ -575,8 +682,13 @@ class StickServer:
                     stats = {"session": session, "frames": expect - 1, "lost": lost, "ip": ip,
                              "seconds": len(pcm) / 2 / RATE, "wall": time.monotonic() - t_start}
                     send_ctrl(CTRL_BUSY, session)
-                    s_ = session
-                    self.on_recording(bytes(pcm), lambda st, s_=s_: send_ctrl(st, s_), stats)
+
+                    def reply(legacy: int | None, outcome: int | None = None, count: int = 0,
+                              line: bytes | None = None, s_: int = session, c_: int = caps) -> None:
+                        send_records(reply_records(c_, outcome, s_, count, line, legacy))
+
+                    stats["caps"] = caps
+                    self.on_recording(bytes(pcm), reply, stats)
                     session = None
         except OSError as e:
             log.info("stick connection error: %s", e)
@@ -661,10 +773,19 @@ if IS_WINDOWS:
         inp.u.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0)
         return inp
 
-    def _send(inputs: list) -> None:
+    def _send(inputs: list) -> bool:
         arr = (INPUT * len(inputs))(*inputs)
         if user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT)) != len(inputs):
             log.warning("SendInput was blocked (err %d)", ctypes.get_last_error())
+            return False
+        return True
+
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = ctypes.c_void_p
+
+    def has_foreground_window() -> bool:
+        """Without a window that has the focus (cursor on the bare desktop) a paste goes nowhere."""
+        return bool(user32.GetForegroundWindow())
 
     def wait_modifiers_released(limit: float = 1.5) -> None:
         """The hotkey itself includes Ctrl; a held modifier would turn our
@@ -739,22 +860,30 @@ if IS_WINDOWS:
         finally:
             user32.CloseClipboard()
 
-    def paste_text(text: str, restore: bool) -> None:
+    def paste_text(text: str, restore: bool) -> bool:
+        """True when the paste keystrokes went out. False: the text stays on the clipboard for Ctrl+V."""
         old = get_clipboard_text() if restore else None
         if not set_clipboard_text(text, private=True):
             log.warning("clipboard busy, typing instead")
-            type_text(text)
-            return
+            return type_text(text)
+        if not has_foreground_window():
+            log.warning("no window has the focus: the text is on the clipboard, not pasted")
+            return False
         wait_modifiers_released()
-        _send([_key(VK_CONTROL), _key(VK_V), _key(VK_V, flags=KEYEVENTF_KEYUP),
-               _key(VK_CONTROL, flags=KEYEVENTF_KEYUP)])
+        if not _send([_key(VK_CONTROL), _key(VK_V), _key(VK_V, flags=KEYEVENTF_KEYUP),
+                      _key(VK_CONTROL, flags=KEYEVENTF_KEYUP)]):
+            return False                      # blocked: leave the text on the clipboard instead of overwriting it
         if old is not None:
             # Give the target app time to read the clipboard before we put the
             # old text back. Only text survives; an image on the clipboard is lost.
             time.sleep(0.6)
             set_clipboard_text(old)
+        return True
 
-    def type_text(text: str) -> None:
+    def type_text(text: str) -> bool:
+        if not has_foreground_window():
+            log.warning("no window has the focus: nothing typed")
+            return False
         wait_modifiers_released()
         units = text.encode("utf-16-le")
         inputs = []
@@ -762,8 +891,10 @@ if IS_WINDOWS:
             cu = int.from_bytes(units[i:i + 2], "little")
             inputs.append(_key(scan=cu, flags=KEYEVENTF_UNICODE))
             inputs.append(_key(scan=cu, flags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+        ok = True
         for i in range(0, len(inputs), 200):
-            _send(inputs[i:i + 200])
+            ok = _send(inputs[i:i + 200]) and ok
+        return ok
 
     def _beep(pattern) -> None:
         import winsound
@@ -793,6 +924,7 @@ class App:
         self.jobs: queue.Queue = queue.Queue()
         self.main_thread_id = 0
         self.generation = 0  # tells a stale max-length timer from the current one
+        self.counter = DayCounter(start_hour=cfg.day_start_hour)
         threading.Thread(target=self._worker, daemon=True).start()
 
     def notify(self, kind: str) -> None:
@@ -831,44 +963,54 @@ class App:
     def _worker(self) -> None:
         while True:
             pcm, reply = self.jobs.get()
-            ok = False
+            outcome, line = OUT_FAILED, None
             try:
-                ok = self._process(pcm)
+                outcome, line = self._process(pcm, want_line=bool(reply) and self.cfg.stick_preview)
             except Exception:
                 log.exception("unexpected error")
                 self.notify("error")
-            if reply:
-                reply(CTRL_DONE if ok else CTRL_ERR)
+            if reply:  # only takes from the stick are counted and answered
+                count = self.counter.current()
+                if outcome == OUT_KEPT:
+                    count = self.counter.bump()
+                log.info("result %d, %d today", outcome, count)
+                # an unpasted take stays "delivered" for old sticks (DONE); the new ones read the result
+                reply(CTRL_DONE if outcome in (OUT_KEPT, OUT_NOT_PASTED) else CTRL_ERR, outcome, count, line)
 
     def on_stick_recording(self, pcm: bytes, reply, stats: dict) -> None:
         log.info("stick: %.1f s audio, %d frames, %d lost", stats["seconds"], stats["frames"], stats["lost"])
         self.jobs.put((pcm, reply))
 
-    def _process(self, pcm: bytes) -> bool:
+    def _process(self, pcm: bytes, want_line: bool = False) -> tuple[int, bytes | None]:
+        """(outcome, picture of the first line or None). The text lives only inside this function."""
         secs = len(pcm) / 2 / RATE
         peak = pcm_peak(pcm)
         if secs < self.cfg.min_seconds or peak < self.cfg.silence_peak:
             # Do not spend quota on an accidental tap or a muted (flat) stick.
             log.info("skipped: %.1f s, peak %d", secs, peak)
             self.notify("error")
-            return False
+            return OUT_SILENT, None
         t0 = time.monotonic()
         try:
             text = transcribe(pcm_to_wav(pcm), self.cfg, load_phrases(self.cfg.vocab_file))
         except TranscribeError as e:
             log.error("transcription failed (%.1f s audio): %s", secs, e)
             self.notify("error")
-            return False
+            return OUT_FAILED, None
         log.info("%.1f s audio -> %d chars in %.1f s%s", secs, len(text), time.monotonic() - t0,
                  f": {text}" if self.cfg.log_text else "")
         if not text:
             self.notify("error")
-            return False
+            return OUT_EMPTY, None
         if self.cfg.output == "type":
-            type_text(text)
+            pasted = type_text(text)
         else:
-            paste_text(text, self.cfg.restore_clipboard)
-        return True
+            pasted = paste_text(text, self.cfg.restore_clipboard)
+        line = render_line(text, self.cfg.preview_font) if want_line else None
+        if not pasted:
+            self.notify("error")
+            return OUT_NOT_PASTED, line
+        return OUT_KEPT, line
 
     def run(self) -> int:
         self.main_thread_id = kernel32.GetCurrentThreadId()
@@ -920,10 +1062,13 @@ def setup_logging(console: bool) -> None:
                         format="%(asctime)s %(levelname)s %(message)s")
 
 
-def wifi_test(cfg: Config) -> int:
-    """Stage T of docs/WIFI-PLAN.md: no transcription, no keys needed."""
+def wifi_test(cfg: Config, cycle: bool = False) -> int:
+    """Stage T of docs/WIFI-PLAN.md: no transcription, no keys needed. With cycle=True the answers go through
+    every screen of the stick in turn: written down, not heard, failed, not pasted, no answer, written down + picture."""
     port = cfg.wifi_port or 47100
     cfg.wifi_port = port
+    steps = [OUT_KEPT, OUT_SILENT, OUT_FAILED, OUT_NOT_PASTED, None, "line"] if cycle else [OUT_KEPT]
+    state = {"n": 0, "step": 0}
 
     def got(pcm: bytes, reply, st: dict) -> None:
         name = f"wifi-test-{st['session']}.wav"
@@ -932,7 +1077,17 @@ def wifi_test(cfg: Config) -> int:
         print(f"session {st['session']} from {st['ip']}: {st['seconds']:.1f} s audio, "
               f"{st['frames']} frames, {st['lost']} lost, sent in {st['wall']:.1f} s, "
               f"peak {pcm_peak(pcm)} -> {name}", flush=True)
-        reply(CTRL_DONE)
+        step = steps[state["step"] % len(steps)]
+        state["step"] += 1
+        if step is None:
+            print("  (no answer on purpose: the stick should say it is not sure after about a minute)", flush=True)
+            return
+        outcome, line = (OUT_KEPT, None) if step == "line" else (step, None)
+        if step == "line":
+            line = render_line("測試 第%d筆" % (state["n"] + 1), cfg.preview_font)
+        if outcome == OUT_KEPT:
+            state["n"] += 1  # kept in memory only: the test never touches the real day count
+        reply(CTRL_DONE if outcome in (OUT_KEPT, OUT_NOT_PASTED) else CTRL_ERR, outcome, state["n"], line)
 
     try:
         StickServer(cfg, got).start()
@@ -947,6 +1102,51 @@ def wifi_test(cfg: Config) -> int:
         return 0
 
 
+def selftest() -> int:
+    """Checks that need no stick, keys or network: the records sent after a take, and the day count.
+    The same cases (and the same bytes) as `btmic wifi-selftest` on the Mac."""
+    import tempfile
+    fails: list[str] = []
+
+    def check(ok: bool, what: str) -> None:
+        print(("ok   " if ok else "FAIL ") + what)
+        if not ok:
+            fails.append(what)
+
+    check(result_record(OUT_NOT_PASTED, 0x1234, 1500) == bytes([0x52, 5, 0x34, 0x12, 0xE7, 0x03]),
+          "R record layout, count capped at 999")
+    check(line_record(1, 12, 16, bytes(32)) is None and line_record(1, 128, 33, bytes(16 * 33)) is None
+          and line_record(1, 128, 16, bytes(5)) is None, "bad picture sizes are refused")
+    rec = line_record(7, 128, 16, bytes([0xA5]) * 256)
+    check(rec is not None and len(rec) == 6 + 256 and rec[:6] == bytes([0x4C, 7, 0, 128, 16, 0]), "L record layout")
+    old = reply_records(0, OUT_KEPT, 7, 12, rec, CTRL_DONE)
+    check(old == [bytes([0x43, 2, 7, 0])], "an old stick (caps 0) gets only the old status")
+    check(all(len(r) <= 8 for r in old), "...and nothing longer than 8 bytes")
+    check(reply_records(CAPS_RESULT, OUT_KEPT, 7, 12, rec, CTRL_DONE) == [bytes([0x52, 1, 7, 0, 12, 0]), bytes([0x43, 2, 7, 0])],
+          "caps 1: R, then DONE")
+    r3 = reply_records(CAPS_RESULT | CAPS_LINE, OUT_KEPT, 7, 12, rec, CTRL_DONE)
+    check(len(r3) == 3 and r3[1] == rec and r3[2] == bytes([0x43, 2, 7, 0]), "caps 3: R, L, DONE")
+    check(len(reply_records(3, OUT_FAILED, 7, 4, rec, CTRL_ERR)) == 2, "no picture for a failed take")
+    check(reply_records(0, OUT_KEPT, 1, 4, rec, None) == [], "caps 0 and no status: nothing is sent")
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "count.json")
+        clock = [datetime.datetime(2026, 11, 11, 10, 0)]
+        c = DayCounter(path, 4, lambda: clock[0])
+        check(c.current() == 0 and c.bump() == 1 and c.bump() == 2, "counter starts at 0 and counts up")
+        clock[0] = datetime.datetime(2026, 11, 12, 2, 30)
+        check(c.current() == 2, "02:30 still belongs to the day before (the day starts at 04:00)")
+        clock[0] = datetime.datetime(2026, 11, 12, 4, 30)
+        check(c.current() == 0 and c.bump() == 1, "after 04:00 a new day starts at 1")
+        with open(path, encoding="utf-8") as f:
+            body = json.load(f)
+        check(set(body) == {"day", "n"} and body["day"] == "2026-11-12", "count file holds only a date and a number")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("{broken")
+        check(c.current() == 0 and c.bump() == 1, "a damaged count file starts again from 0")
+    print("winvoice selftest passed" if not fails else f"winvoice selftest FAILED: {len(fails)}")
+    return 1 if fails else 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Ctrl+F12 dictation via Azure Speech or Groq")
     ap.add_argument("--config", help="path to winvoice.ini")
@@ -955,8 +1155,14 @@ def main(argv=None) -> int:
     ap.add_argument("--file", help="transcribe a 16 kHz mono 16-bit WAV and print")
     ap.add_argument("--wifi-test", action="store_true",
                     help="wait for the stick over Wi-Fi, save each recording as a WAV and print stats")
+    ap.add_argument("--cycle", action="store_true",
+                    help="with --wifi-test: answer each take differently to see every screen of the stick")
+    ap.add_argument("--selftest", action="store_true", help="check the reply records and the day count (no stick needed)")
     args = ap.parse_args(argv)
     setup_logging(console=True)
+
+    if args.selftest:
+        return selftest()
 
     if args.list_devices:
         import sounddevice as sd
@@ -972,7 +1178,7 @@ def main(argv=None) -> int:
 
     cfg = Config(args.config)
     if args.wifi_test:
-        return wifi_test(cfg)
+        return wifi_test(cfg, cycle=args.cycle)
     errs = cfg.validate()
     if errs:
         for e in errs:
