@@ -203,6 +203,8 @@ extern volatile uint32_t        g_vad_level;
 extern volatile bool            g_vad_active;
 extern volatile bool            g_vad_display_enabled;
 extern volatile bool            g_imu_mute;
+// Lying flat on the table with the flat-mute setting on: the voice apps neither record nor say "ready".
+static inline bool vox_flat_muted(void) { return vox_config_flat_mute_enabled() && g_imu_mute; }
 extern volatile uint32_t vox_panic_magic;
 extern volatile uint32_t vox_panic_pc;
 extern volatile uint32_t vox_panic_exc;

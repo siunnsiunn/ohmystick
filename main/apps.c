@@ -118,7 +118,7 @@ static uint32_t voice_tick(bool first, bool note)
     int ui = (int)btmic_ui_state();
     btmic_result_t res;
     btmic_result(&res);
-    int key = ui * 100 + btmic_pending() + (note ? 10000 : 0) + (res.seq & 0x7F) * 100000;
+    int key = ui * 100 + btmic_pending() + (note ? 10000 : 0) + (res.seq & 0x7F) * 100000 + (vox_flat_muted() ? 100000000 : 0);
     if (first) { last_ui = ui; last_seq = res.seq; }    // nothing to announce for what was already there
     if (!note && res.live && (ui != last_ui || res.seq != last_seq)) {
         if (ui == BTMIC_UI_KEPT) beep_ok();
@@ -138,9 +138,13 @@ static int  voice_activity(void)
 {
     btmic_result_t res;
     btmic_result(&res);
-    return (int)btmic_ui_state() * 100 + btmic_pending() + (res.seq & 0x7F) * 100000;
+    return (int)btmic_ui_state() * 100 + btmic_pending() + (res.seq & 0x7F) * 100000 + (vox_flat_muted() ? 100000000 : 0);
 }
-static void whisper_front_down(void)     { btmic_start(false); }   // live: needs the Mac listening
+static void whisper_front_down(void)                    // live: needs the Mac listening; not while lying flat
+{
+    if (vox_flat_muted()) { beep_play(2); return; }
+    btmic_start(false);
+}
 static void note_front_down(void)        { btmic_start(true); }    // stored on the stick
 static void voice_front_up(uint32_t held, bool is_long) { (void)held; (void)is_long; btmic_stop(); }
 static void voice_side_down(void)        { if (!btmic_recording()) enter_app(NULL); }
@@ -160,7 +164,7 @@ static void icon_wifi(int x, int y, uint16_t fg, uint16_t bg)       // three arc
 // What the screen shows changes with the state, a new result, the picture and the "earlier take failed" note.
 static int wifi_key(int ui, const wifimic_result_t *r, bool line)
 {
-    return ui + 100 * (r->seq & 0xFF) + 100000 * (line ? 1 : 0) + 200000 * (r->prev_fail ? 1 : 0);
+    return ui + 100 * (r->seq & 0xFF) + 100000 * (line ? 1 : 0) + 200000 * (r->prev_fail ? 1 : 0) + 400000 * (vox_flat_muted() ? 1 : 0);
 }
 static uint32_t wifi_tick(bool first)
 {

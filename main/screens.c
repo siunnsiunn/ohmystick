@@ -157,6 +157,9 @@ void lcd_draw_btrec(int ui, bool note)
         return;
     }
     if (ui == BTMIC_UI_ERR && !note && res.outcome) fail_words(res.outcome, false, &word, &wcol, &wscale, &hint);
+    if (!note && ui == BTMIC_UI_READY && vox_flat_muted()) {     // say it before the first press, not after a take
+        word = "平放靜音"; wcol = COL_ORANGE; wscale = 2; hint = "平放時不錄音";
+    }
     zh_center(34, note ? "語音筆記" : "即時聽寫", COL_LIGHT_GRAY, 2);
     zh_center(wscale == 3 ? (LCD_H - 36) / 2 : (LCD_H - 24) / 2, word, wcol, wscale);
     if (note && pending > 0 && ui != BTMIC_UI_REC_OFF && ui != BTMIC_UI_REC) {
@@ -196,6 +199,9 @@ void lcd_draw_wifimic(int ui)
     uint16_t wcol = k[ui].col;
     int wscale = 3;
     if (ui == WIFIMIC_UI_ERR) fail_words(res.outcome, res.flat, &word, &wcol, &wscale, &hint);
+    if (ui == WIFIMIC_UI_READY && vox_flat_muted()) {            // say it before the first press, not after a take
+        word = "平放靜音"; wcol = COL_ORANGE; wscale = 2; hint = "平放時不錄音";
+    }
     xSemaphoreTake(g_pres_lcd_mu, portMAX_DELAY);
     lcd_clear(COL_BLACK);
     if (ui == WIFIMIC_UI_KEPT) {                    // no title, no addresses: only "written down"
