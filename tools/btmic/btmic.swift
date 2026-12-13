@@ -236,9 +236,11 @@ func saveToInbox(_ text: String) -> Bool {
         log("cannot write \(path): \(error.localizedDescription)")
         return false
     }
-    InboxStore.add(text)                       // same text for agents; the .md stays for reading
+    let id = InboxStore.makeID(text)
+    InboxStore.add(text, id: id)               // same text for agents; the .md stays for reading
     log("saved to \(path)")
     copyToCloud(text)                          // optional, off unless a folder is configured
+    MemosOutbox.enqueue(text, inboxID: id)     // optional, off unless a Memos URL is configured
     return true
 }
 
@@ -269,6 +271,107 @@ func copyToCloud(_ text: String) {
         log("copied to cloud folder")
     } catch {
         log("cloud copy failed: \(error.localizedDescription)")
+    }
+}
+
+/// Opt-in upload of each note to a Memos server (26.x REST API) as a private memo.
+/// Enabled by BTMIC_MEMOS_URL or a one-line ~/.btmic-memos-url (for example https://memos.example.com).
+/// The access token is read from the login keychain (service "<host>-pat", account "btmic"), never
+/// from a file or the environment. Each note is first written to ~/.btmic-memos-outbox/ and sent from
+/// there, so a failed upload never blocks the local inbox or the stick's DONE; it is retried later.
+/// The memo ID is derived from the inbox ID, so a resend that already arrived answers 409 and is dropped.
+enum MemosOutbox {
+    static let dir = NSHomeDirectory() + "/.btmic-memos-outbox"
+    static let queue = DispatchQueue(label: "btmic.memos")
+    static let tag = "#語音備忘"
+
+    struct Pending: Codable { var memo_id: String; var content: String }
+
+    static func baseURL() -> URL? {
+        var s = ProcessInfo.processInfo.environment["BTMIC_MEMOS_URL"] ?? ""
+        if s.isEmpty, let f = try? String(contentsOfFile: NSHomeDirectory() + "/.btmic-memos-url", encoding: .utf8) {
+            s = f.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        while s.hasSuffix("/") { s.removeLast() }
+        guard !s.isEmpty, let u = URL(string: s), u.scheme == "https", u.host != nil else { return nil }
+        return u
+    }
+
+    /// Memos IDs allow [a-zA-Z0-9-], at most 36 characters.
+    static func memoID(_ inboxID: String) -> String {
+        let clean = String(inboxID.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) && $0.isASCII || $0 == "-" })
+        return String(("btmic-" + clean).prefix(36))
+    }
+
+    static func enqueue(_ text: String, inboxID: String) {
+        guard baseURL() != nil else { return }
+        let p = Pending(memo_id: memoID(inboxID), content: text + "\n\n" + tag)
+        do {
+            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let file = dir + "/\(p.memo_id).json"
+            guard FileManager.default.createFile(atPath: file, contents: try JSONEncoder().encode(p), attributes: [.posixPermissions: 0o600]) else {
+                log("memos: cannot queue note"); return
+            }
+        } catch {
+            log("memos: cannot queue note: \(error.localizedDescription)"); return
+        }
+        flush()
+    }
+
+    /// Token from the keychain via /usr/bin/security (the tool that stored it, so no access prompt).
+    static func token(host: String) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        p.arguments = ["find-generic-password", "-a", "btmic", "-s", "\(host)-pat", "-w"]
+        let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return nil }
+        let t = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+
+    /// Sends what is queued, oldest first, on a background queue. Sent (201/200) and duplicate (409)
+    /// notes leave the outbox; anything else stays for the next flush.
+    static func flush(completion: (() -> Void)? = nil) {
+        queue.async {
+            defer { completion?() }
+            guard let base = baseURL(), let host = base.host else { return }
+            let files = ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).filter { $0.hasSuffix(".json") }.sorted()
+            guard !files.isEmpty else { return }
+            guard let tok = token(host: host) else { log("memos: no token in keychain for \(host), \(files.count) queued"); return }
+            for name in files {
+                let path = dir + "/" + name
+                guard let data = FileManager.default.contents(atPath: path),
+                      let p = try? JSONDecoder().decode(Pending.self, from: data) else { continue }
+                var comps = URLComponents(url: base.appendingPathComponent("api/memos"), resolvingAgainstBaseURL: false)!
+                comps.queryItems = [URLQueryItem(name: "memoId", value: p.memo_id)]
+                var req = URLRequest(url: comps.url!, timeoutInterval: 30)
+                req.httpMethod = "POST"
+                req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try? JSONSerialization.data(withJSONObject: ["content": p.content, "visibility": "PRIVATE"])
+                let done = DispatchSemaphore(value: 0)
+                var status = 0
+                URLSession.shared.dataTask(with: req) { _, resp, _ in
+                    status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    done.signal()
+                }.resume()
+                done.wait()
+                switch status {
+                case 200, 201:
+                    log("memos: uploaded \(p.memo_id) (\(p.content.count) chars)")
+                    try? FileManager.default.removeItem(atPath: path)
+                case 409:
+                    log("memos: \(p.memo_id) already there, dropped from outbox")
+                    try? FileManager.default.removeItem(atPath: path)
+                default:
+                    log("memos: upload failed (HTTP \(status)), \(p.memo_id) kept for retry")
+                    return                                   // server or network trouble: try the rest later
+                }
+            }
+        }
     }
 }
 
@@ -456,8 +559,8 @@ enum InboxStore {
     }
 
     @discardableResult
-    static func add(_ text: String) -> Bool {
-        let item = InboxItem(id: makeID(text), recorded_at: iso.string(from: Date()), text: text)
+    static func add(_ text: String, id: String? = nil) -> Bool {
+        let item = InboxItem(id: id ?? makeID(text), recorded_at: iso.string(from: Date()), text: text)
         return transact { $0.append(item); return true }
     }
 }
@@ -1368,7 +1471,28 @@ case "listen":
         log("note: no Accessibility permission, text will be copied but not pasted")
     }
     let listener = Listener(pressReturn: ProcessInfo.processInfo.environment["BTMIC_ENTER"] == "1")
-    withExtendedLifetime(listener) { RunLoop.main.run() }
+    // Notes that could not reach Memos earlier (offline, server down) are retried every 5 minutes.
+    let memosRetry = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { _ in MemosOutbox.flush() }
+    MemosOutbox.flush()
+    withExtendedLifetime((listener, memosRetry)) { RunLoop.main.run() }
+case "memos":
+    // `btmic memos send <text>`: queue a note exactly as a stored recording would and upload it.
+    // `btmic memos flush`: retry what is queued. Both need the Memos URL and the keychain token.
+    guard MemosOutbox.baseURL() != nil else { fail("memos: set BTMIC_MEMOS_URL or ~/.btmic-memos-url (https://...)") }
+    let sub = args.count >= 2 ? args[1] : ""
+    let done = DispatchSemaphore(value: 0)
+    if sub == "send", args.count >= 3 {
+        let text = args[2...].joined(separator: " ")
+        MemosOutbox.enqueue(text, inboxID: InboxStore.makeID(text))
+        MemosOutbox.flush { done.signal() }
+    } else if sub == "flush" {
+        MemosOutbox.flush { done.signal() }
+    } else {
+        fail("usage: btmic memos send <text> | memos flush")
+    }
+    done.wait()
+    let left = ((try? FileManager.default.contentsOfDirectory(atPath: MemosOutbox.dir)) ?? []).filter { $0.hasSuffix(".json") }.count
+    print("memos outbox: \(left) left")
 default:
-    fail("usage: btmic selftest <wav> [--paste] | listen | inbox ...")
+    fail("usage: btmic selftest <wav> [--paste] | listen | inbox ... | memos send <text> | memos flush")
 }
