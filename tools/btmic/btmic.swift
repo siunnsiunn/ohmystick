@@ -7,6 +7,7 @@
 import AppKit
 import CoreBluetooth
 import ApplicationServices
+import CryptoKit
 import Foundation
 
 // MARK: - IMA ADPCM (16 kHz mono)
@@ -65,7 +66,7 @@ let frameLen = frameHeaderLen + samplesPerFrame / 2
 enum FrameType: UInt8 { case audio = 1, end = 2, start = 3 }
 
 func makeFrame(type: FrameType, session: UInt16, seq: UInt16,
-               pcm: [Int16], state: inout AdpcmState) -> [UInt8] {
+               pcm: [Int16], state: inout AdpcmState, caps: UInt8 = 0) -> [UInt8] {
     var f = [UInt8](repeating: 0, count: type == .audio ? frameLen : frameHeaderLen)
     f[0] = 1; f[1] = type.rawValue
     f[2] = UInt8(session & 0xFF); f[3] = UInt8(session >> 8)
@@ -73,6 +74,7 @@ func makeFrame(type: FrameType, session: UInt16, seq: UInt16,
     f[6] = 1                                     // codec: IMA ADPCM 16 kHz mono
     let p = UInt16(bitPattern: Int16(state.predictor))
     f[8] = UInt8(p & 0xFF); f[9] = UInt8(p >> 8); f[10] = UInt8(state.index)
+    f[11] = caps
     guard type == .audio else { return f }
     var padded = pcm
     if padded.count < samplesPerFrame { padded += [Int16](repeating: 0, count: samplesPerFrame - padded.count) }
@@ -86,9 +88,12 @@ func makeFrame(type: FrameType, session: UInt16, seq: UInt16,
 
 let maxSamples = 16000 * 70
 let flagOffline: UInt8 = 0x01     // frame byte 7: a recording stored on the stick
+let capsResult: UInt8 = 0x01      // frame byte 11: the stick understands the 'R' result record
+let capsLine: UInt8 = 0x02        // ... and the 'L' first-line picture (Wi-Fi only)
 
 struct ParsedFrame {
     var flags: UInt8 = 0
+    var caps: UInt8 = 0          // frame byte 11: what the stick understands back (capsResult, capsLine)
     var type: FrameType
     var session: UInt16
     var seq: UInt16
@@ -111,7 +116,7 @@ func parseFrame(_ f: [UInt8]) -> ParsedFrame? {
             pcm.append(adpcmDecodeSample(b >> 4, &s))
         }
     }
-    return ParsedFrame(flags: f[7], type: type, session: session, seq: seq, pcm: pcm)
+    return ParsedFrame(flags: f[7], caps: f[11], type: type, session: session, seq: seq, pcm: pcm)
 }
 
 // MARK: - WAV
@@ -231,9 +236,11 @@ func saveToInbox(_ text: String) -> Bool {
         log("cannot write \(path): \(error.localizedDescription)")
         return false
     }
-    InboxStore.add(text)                       // same text for agents; the .md stays for reading
+    let id = InboxStore.makeID(text)
+    InboxStore.add(text, id: id)               // same text for agents; the .md stays for reading
     log("saved to \(path)")
     copyToCloud(text)                          // optional, off unless a folder is configured
+    MemosOutbox.enqueue(text, inboxID: id)     // optional, off unless a Memos URL is configured
     return true
 }
 
@@ -267,14 +274,116 @@ func copyToCloud(_ text: String) {
     }
 }
 
+/// Opt-in upload of each note to a Memos server (26.x REST API) as a private memo.
+/// Enabled by BTMIC_MEMOS_URL or a one-line ~/.btmic-memos-url (for example https://memos.example.com).
+/// The access token is read from the login keychain (service "<host>-pat", account "btmic"), never
+/// from a file or the environment. Each note is first written to ~/.btmic-memos-outbox/ and sent from
+/// there, so a failed upload never blocks the local inbox or the stick's DONE; it is retried later.
+/// The memo ID is derived from the inbox ID, so a resend that already arrived answers 409 and is dropped.
+enum MemosOutbox {
+    static let dir = NSHomeDirectory() + "/.btmic-memos-outbox"
+    static let queue = DispatchQueue(label: "btmic.memos")
+    static let tag = "#語音備忘"
+
+    struct Pending: Codable { var memo_id: String; var content: String }
+
+    static func baseURL() -> URL? {
+        var s = ProcessInfo.processInfo.environment["BTMIC_MEMOS_URL"] ?? ""
+        if s.isEmpty, let f = try? String(contentsOfFile: NSHomeDirectory() + "/.btmic-memos-url", encoding: .utf8) {
+            s = f.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        while s.hasSuffix("/") { s.removeLast() }
+        guard !s.isEmpty, let u = URL(string: s), u.scheme == "https", u.host != nil else { return nil }
+        return u
+    }
+
+    /// Memos IDs allow [a-zA-Z0-9-], at most 36 characters.
+    static func memoID(_ inboxID: String) -> String {
+        let clean = String(inboxID.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) && $0.isASCII || $0 == "-" })
+        return String(("btmic-" + clean).prefix(36))
+    }
+
+    static func enqueue(_ text: String, inboxID: String) {
+        guard baseURL() != nil else { return }
+        let p = Pending(memo_id: memoID(inboxID), content: text + "\n\n" + tag)
+        do {
+            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let file = dir + "/\(p.memo_id).json"
+            guard FileManager.default.createFile(atPath: file, contents: try JSONEncoder().encode(p), attributes: [.posixPermissions: 0o600]) else {
+                log("memos: cannot queue note"); return
+            }
+        } catch {
+            log("memos: cannot queue note: \(error.localizedDescription)"); return
+        }
+        flush()
+    }
+
+    /// Token from the keychain via /usr/bin/security (the tool that stored it, so no access prompt).
+    static func token(host: String) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        p.arguments = ["find-generic-password", "-a", "btmic", "-s", "\(host)-pat", "-w"]
+        let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return nil }
+        let t = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+
+    /// Sends what is queued, oldest first, on a background queue. Sent (201/200) and duplicate (409)
+    /// notes leave the outbox; anything else stays for the next flush.
+    static func flush(completion: (() -> Void)? = nil) {
+        queue.async {
+            defer { completion?() }
+            guard let base = baseURL(), let host = base.host else { return }
+            let files = ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).filter { $0.hasSuffix(".json") }.sorted()
+            guard !files.isEmpty else { return }
+            guard let tok = token(host: host) else { log("memos: no token in keychain for \(host), \(files.count) queued"); return }
+            for name in files {
+                let path = dir + "/" + name
+                guard let data = FileManager.default.contents(atPath: path),
+                      let p = try? JSONDecoder().decode(Pending.self, from: data) else { continue }
+                var comps = URLComponents(url: base.appendingPathComponent("api/memos"), resolvingAgainstBaseURL: false)!
+                comps.queryItems = [URLQueryItem(name: "memoId", value: p.memo_id)]
+                var req = URLRequest(url: comps.url!, timeoutInterval: 30)
+                req.httpMethod = "POST"
+                req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try? JSONSerialization.data(withJSONObject: ["content": p.content, "visibility": "PRIVATE"])
+                let done = DispatchSemaphore(value: 0)
+                var status = 0
+                URLSession.shared.dataTask(with: req) { _, resp, _ in
+                    status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    done.signal()
+                }.resume()
+                done.wait()
+                switch status {
+                case 200, 201:
+                    log("memos: uploaded \(p.memo_id) (\(p.content.count) chars)")
+                    try? FileManager.default.removeItem(atPath: path)
+                case 409:
+                    log("memos: \(p.memo_id) already there, dropped from outbox")
+                    try? FileManager.default.removeItem(atPath: path)
+                default:
+                    log("memos: upload failed (HTTP \(status)), \(p.memo_id) kept for retry")
+                    return                                   // server or network trouble: try the rest later
+                }
+            }
+        }
+    }
+}
+
 /// Copies to the clipboard, and pastes (Cmd+V, optional Return) only when this
 /// process has the Accessibility permission. Never pastes silently otherwise.
-func deliver(_ text: String, pressReturn: Bool) {
+@discardableResult
+func deliver(_ text: String, pressReturn: Bool) -> Bool {
     NSPasteboard.general.clearContents()
     NSPasteboard.general.setString(text, forType: .string)
     guard AXIsProcessTrusted() else {
         FileHandle.standardError.write(Data("(no Accessibility permission: text copied, not pasted)\n".utf8))
-        return
+        return false
     }
     func key(_ code: CGKeyCode, flags: CGEventFlags = []) {
         for down in [true, false] {
@@ -285,8 +394,109 @@ func deliver(_ text: String, pressReturn: Bool) {
     }
     key(9, flags: .maskCommand)             // V
     if pressReturn { usleep(80_000); key(36) }
+    return true
 }
 
+
+// MARK: - Result of a take, count of the day, first-line picture (stick_msg.h on the firmware side)
+//
+// After a take ends the stick is told how it went, so it can show "written down" or the reason it
+// did not work. Only sent when the frames said the stick understands it (caps), so old firmware
+// never sees these. Nothing here keeps the text: the counter file holds a date and a number.
+
+enum Outcome: UInt8 { case kept = 1, silent = 2, failed = 3, empty = 4, notPasted = 5 }
+
+/// 'R', outcome, session (u16 LE), count (u16 LE): always 6 bytes (older firmware reads at most 8).
+func resultRecord(_ o: Outcome, session: UInt16, count: Int) -> Data {
+    let c = UInt16(max(0, min(count, 999)))
+    return Data([0x52, o.rawValue, UInt8(session & 0xFF), UInt8(session >> 8), UInt8(c & 0xFF), UInt8(c >> 8)])
+}
+
+/// 'L', session, w, h, flags = 0, then h rows of w/8 bytes, leftmost pixel in the top bit. nil if it does not fit the rules.
+func lineRecord(session: UInt16, w: Int, h: Int, bits: [UInt8]) -> Data? {
+    guard w >= 8, w <= 128, w % 8 == 0, h >= 1, h <= 32, bits.count == w / 8 * h else { return nil }
+    return Data([0x4C, UInt8(session & 0xFF), UInt8(session >> 8), UInt8(w), UInt8(h), 0] + bits)
+}
+
+func controlRecord(_ c: Ctrl, session: UInt16?) -> Data {
+    let s = session ?? 0
+    return Data([0x43, c.rawValue, UInt8(s & 0xFF), UInt8(s >> 8)])
+}
+
+/// What goes to a stick on the Wi-Fi link after a take, in this order: 'R', 'L', then the old-style status.
+/// An old stick (caps = 0) only ever gets the status, exactly as before.
+func wifiReplyRecords(caps: UInt8, outcome: Outcome?, session: UInt16, count: Int, line: Data?, legacy: Ctrl?) -> [Data] {
+    var out: [Data] = []
+    if caps & capsResult != 0, let o = outcome {
+        out.append(resultRecord(o, session: session, count: count))
+        if caps & capsLine != 0, let l = line, o == .kept || o == .notPasted { out.append(l) }
+    }
+    if let c = legacy { out.append(controlRecord(c, session: session)) }
+    return out
+}
+
+/// Takes written down today. The day starts at BTMIC_DAY_START (default 4 am) so a night shift stays one day.
+final class DayCounter {
+    private let path: String
+    private let startHour: Int
+    private let now: () -> Date
+
+    init(path: String = NSHomeDirectory() + "/.btmic-count",
+         startHour: Int = Int(ProcessInfo.processInfo.environment["BTMIC_DAY_START"] ?? "") ?? 4,
+         now: @escaping () -> Date = Date.init) {
+        self.path = path; self.startHour = max(0, min(startHour, 12)); self.now = now
+    }
+
+    private func today() -> String {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; f.locale = Locale(identifier: "en_US_POSIX")
+        return f.string(from: now().addingTimeInterval(-Double(startHour) * 3600))
+    }
+
+    func current() -> Int {
+        guard let s = try? String(contentsOfFile: path, encoding: .utf8) else { return 0 }
+        let parts = s.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ")
+        guard parts.count == 2, parts[0] == today(), let n = Int(parts[1]), n >= 0 else { return 0 }
+        return n
+    }
+
+    @discardableResult
+    func bump() -> Int {
+        let n = current() + 1
+        do {
+            try Data("\(today()) \(n)\n".utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        } catch { log("cannot write the day count: \(error.localizedDescription)") }
+        return n
+    }
+}
+
+/// The first line of the text as a 128 x 16 one-bit picture (rows top to bottom, leftmost pixel in the top bit).
+/// Drawn in memory only. nil when there is no text to draw.
+func renderLine(_ text: String) -> (w: Int, h: Int, bits: [UInt8])? {
+    let w = 128, h = 16
+    guard let first = text.split(whereSeparator: \.isNewline).map({ $0.trimmingCharacters(in: .whitespaces) }).first(where: { !$0.isEmpty }) else { return nil }
+    let font = CTFontCreateWithName("PingFang TC" as CFString, 13, nil)
+    func line(_ s: String) -> CTLine {
+        CTLineCreateWithAttributedString(NSAttributedString(string: s, attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true]))
+    }
+    var chars = Array(first)
+    while chars.count > 1, CTLineGetTypographicBounds(line(String(chars)), nil, nil, nil) > Double(w) { chars.removeLast() }
+    var gray = [UInt8](repeating: 0, count: w * h)
+    let drawn: Bool = gray.withUnsafeMutableBytes { buf in
+        guard let ctx = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+        ctx.setFillColor(gray: 1, alpha: 1)
+        ctx.textPosition = CGPoint(x: 0, y: 4)
+        CTLineDraw(line(String(chars)), ctx)
+        return true
+    }
+    guard drawn else { return nil }
+    var bits = [UInt8](repeating: 0, count: w / 8 * h)
+    for y in 0..<h { for x in 0..<w where gray[y * w + x] >= 128 { bits[y * (w / 8) + x / 8] |= 0x80 >> UInt8(x % 8) } }
+    return (w, h, bits)
+}
 
 // MARK: - Inbox queue (agent-neutral)
 //
@@ -349,8 +559,8 @@ enum InboxStore {
     }
 
     @discardableResult
-    static func add(_ text: String) -> Bool {
-        let item = InboxItem(id: makeID(text), recorded_at: iso.string(from: Date()), text: text)
+    static func add(_ text: String, id: String? = nil) -> Bool {
+        let item = InboxItem(id: id ?? makeID(text), recorded_at: iso.string(from: Date()), text: text)
         return transact { $0.append(item); return true }
     }
 }
@@ -485,6 +695,10 @@ final class Listener: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     private var offline = false
     private var lastFinished: UInt16? = nil      // a finished session: its late frames must not start a new one
     private var gotEnd = false
+    private var caps: UInt8 = 0                  // what the stick of this recording understands back (frame byte 11)
+    private var viaWifi = false                  // this recording came over Wi-Fi, so its answers go back that way
+    private let counter = DayCounter()
+    private let stickPreview = ProcessInfo.processInfo.environment["BTMIC_STICK_PREVIEW"] == "1"   // opt-in: first line on the stick's screen
     private var queued: [UInt16] = []            // recordings waiting for or in transcription
     private var heartbeat: Timer?
     private var idleTimeout: DispatchWorkItem?
@@ -493,6 +707,7 @@ final class Listener: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         self.pressReturn = pressReturn
         super.init()
         central = CBCentralManager(delegate: self, queue: nil)
+        startWifi()
     }
 
     // ---- finding the stick -------------------------------------------------
@@ -604,6 +819,12 @@ final class Listener: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     // ---- receiving ---------------------------------------------------------
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
         guard c.uuid == btmicAudio, let data = c.value, let f = parseFrame([UInt8](data)) else { return }
+        handleFrame(f, wifi: false)
+    }
+
+    /// One frame from either transport: a BLE notification or the Wi-Fi link.
+    private func handleFrame(_ f: ParsedFrame, wifi: Bool) {
+        if !active || f.session != session || f.type == .start { caps = f.caps; viaWifi = wifi } else if f.caps != 0 { caps = f.caps }
         switch f.type {
         case .start:
             begin(session: f.session, firstSeq: 1, offline: f.flags & flagOffline != 0)
@@ -651,6 +872,7 @@ final class Listener: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         let samples = pcm
         let lost = lostFrames
         let stored = offline
+        let capsNow = caps, wifiNow = viaWifi
         pcm = []
         lastFinished = session
         // A stored recording that never reached its end frame is cut short: do not
@@ -665,21 +887,27 @@ final class Listener: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         let sess = session
         send(.busy, session: sess)
         queued.append(sess)
-        work.async { self.process(samples, stored: stored, session: sess) }
+        work.async { self.process(samples, stored: stored, session: sess, caps: capsNow, wifi: wifiNow) }
     }
 
     // ---- transcribe + deliver ------------------------------------------------
-    private func process(_ samples: [Int16], stored: Bool, session sess: UInt16) {
-        func reply(_ c: Ctrl) { DispatchQueue.main.async { self.queued.removeAll { $0 == sess }; self.send(c, session: sess) } }
+    private func process(_ samples: [Int16], stored: Bool, session sess: UInt16, caps: UInt8, wifi: Bool) {
         defer { DispatchQueue.main.async { self.queued.removeAll { $0 == sess } } }
-        // A stored recording with nothing in it is not a failure: tell the stick it
-        // may drop it, otherwise it would flash ERR and keep re-sending it.
+        // `outcome` is what the stick is told with the 'R' record; a stored recording (NOTE) with nothing in it
+        // is answered the old way only (DONE, so the stick drops it), the stick shows no reason for those.
+        func reply(_ c: Ctrl, _ outcome: Outcome?) {
+            DispatchQueue.main.async {
+                self.queued.removeAll { $0 == sess }
+                self.sendResult(outcome, legacy: c, session: sess, caps: caps, wifi: wifi, line: nil)
+            }
+        }
         let nothing: Ctrl = stored ? .done : .err
-        guard samples.count >= 4800 else { log("too short, ignored"); reply(nothing); return }
+        let silent: Outcome? = stored ? nil : .silent
+        guard samples.count >= 4800 else { log("too short, ignored"); reply(nothing, silent); return }
         var sum = 0.0
         for s in samples { sum += Double(s) * Double(s) }
         let rms = (sum / Double(samples.count)).squareRoot()
-        guard rms >= 40 else { log("silence (rms \(Int(rms))), ignored"); reply(nothing); return }
+        guard rms >= 40 else { log("silence (rms \(Int(rms))), ignored"); reply(nothing, silent); return }
 
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("btmic-\(getpid())-\(sess)")
         // Our own scratch files (audio and text): delete for good, never into the Trash.
@@ -694,21 +922,46 @@ final class Listener: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             // The transcript is clinical content: the log gets its length, the text only on request.
             let shown = ProcessInfo.processInfo.environment["BTMIC_LOG_TEXT"] == "1" ? ": \(text)" : ""
             log(String(format: "text (%.1f s, %d chars)", Date().timeIntervalSince(started), text.count) + shown)
-            guard !text.isEmpty else { reply(nothing); return }
+            guard !text.isEmpty else { reply(nothing, stored ? nil : .empty); return }
             DispatchQueue.main.async {
+                var outcome = Outcome.kept
                 if stored {
                     // Recorded earlier: the cursor is somewhere else now, so file it instead of pasting.
                     // If it cannot be filed the stick must keep it: no DONE.
                     guard saveToInbox(text) else { return }
-                } else {
-                    deliver(text, pressReturn: self.pressReturn)
+                } else if !deliver(text, pressReturn: self.pressReturn) {
+                    outcome = .notPasted             // copied but not pasted: the stick must not say "written down"
                 }
-                self.send(.done, session: sess)
+                // The picture of the first line is drawn here and dropped right after sending; it is opt-in.
+                var line: Data? = nil
+                if wifi && self.stickPreview && caps & capsLine != 0, let r = renderLine(text) {
+                    line = lineRecord(session: sess, w: r.w, h: r.h, bits: r.bits)
+                }
+                self.queued.removeAll { $0 == sess }
+                self.sendResult(outcome, legacy: .done, session: sess, caps: caps, wifi: wifi, line: line)
             }
         } catch {
             log("error: \(error.localizedDescription)")
             // A stored recording stays on the stick for another try; only live ones are answered.
-            if !stored { reply(.err) }
+            if !stored { reply(.err, .failed) }
+        }
+    }
+
+    /// Tells the stick how the take ended (main thread). The count only goes up for takes that were written down.
+    private func sendResult(_ outcome: Outcome?, legacy: Ctrl, session sess: UInt16, caps: UInt8, wifi: Bool, line: Data?) {
+        var count = counter.current()
+        if outcome == .kept { count = counter.bump() }
+        if let o = outcome { log("result \(o) for session \(sess), \(count) today") }
+        if wifi {
+            // not-pasted is still "delivered" to older sticks (DONE), as before; the new ones read the 'R'
+            for rec in wifiReplyRecords(caps: caps, outcome: outcome, session: sess, count: count, line: line, legacy: legacy) {
+                wifiLink?.sendRecord(rec)
+            }
+        } else {
+            if caps & capsResult != 0, let o = outcome, let p = peripheral, let ch = ctrlChar {
+                p.writeValue(resultRecord(o, session: sess, count: count), for: ch, type: .withoutResponse)
+            }
+            send(legacy, session: sess)
         }
     }
 
@@ -722,10 +975,275 @@ final class Listener: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     /// Status goes with the recording's session number so a stick that is waiting
     /// for an answer about one recording is never satisfied by another's.
     private func send(_ c: Ctrl, session: UInt16? = nil) {
-        guard let p = peripheral, let ch = ctrlChar else { return }
-        var bytes: [UInt8] = [c.rawValue]
-        if let s = session { bytes += [UInt8(s & 0xFF), UInt8(s >> 8)] }
-        p.writeValue(Data(bytes), for: ch, type: .withoutResponse)
+        if let p = peripheral, let ch = ctrlChar {
+            var bytes: [UInt8] = [c.rawValue]
+            if let s = session { bytes += [UInt8(s & 0xFF), UInt8(s >> 8)] }
+            p.writeValue(Data(bytes), for: ch, type: .withoutResponse)
+        }
+        wifiLink?.send(c, session: session)
+    }
+
+    // ---- the stick over Wi-Fi ------------------------------------------------
+    // The stick's WIFI app connects to us (TCP, authenticated and encrypted with the pairing key).
+    // Its frames go through the same handleFrame / finish / process path as the BLE ones; the
+    // stick uses one transport at a time, so the recording state is shared.
+    private var wifiReceiver: WifiReceiver?
+    private var wifiLink: WifiLink?
+    private var wifiBeat: Timer?
+
+    private func startWifi() {
+        guard let psk = wifiPairingKey() else {
+            log("Wi-Fi receiver off: put a pairing key of at least \(wifiKeyMinLength) characters in ~/.btmic-wifi-key")
+            return
+        }
+        let r = WifiReceiver(psk: psk, port: wifiPort)
+        r.onUp = { [weak self] l in self?.wifiUp(l) }
+        r.onDown = { [weak self] l in self?.wifiDown(l) }
+        r.onFrame = { [weak self] f in self?.handleFrame(f, wifi: true) }
+        do { try r.start(); wifiReceiver = r; log("Wi-Fi receiver listening on TCP port \(wifiPort)") }
+        catch { log("Wi-Fi receiver could not start: \(error.localizedDescription)") }
+    }
+
+    private func wifiUp(_ l: WifiLink) {
+        wifiLink?.hangUp()
+        wifiLink = l
+        log("Wi-Fi: stick at \(l.peer) passed the pairing-key check")
+        send(.ping)
+        wifiBeat?.invalidate()
+        wifiBeat = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.beat() }
+    }
+
+    private func wifiDown(_ l: WifiLink) {
+        guard wifiLink === l else { return }
+        wifiLink = nil
+        wifiBeat?.invalidate(); wifiBeat = nil
+        log("Wi-Fi: stick disconnected")
+    }
+}
+
+// MARK: - Wi-Fi receiver (the stick's WIFI app over the local network)
+//
+// Same protocol as tools/winvoice (docs/WIFI-PLAN.md, docs/firmware/wifi-lan/README.md); keep the
+// handshake and the record format in step with winvoice.py's _handshake() and main/wifimic.c:
+//   stick -> Mac: ns (16 random bytes)
+//   Mac -> stick: np (16 random) + HMAC-SHA256(key, "P" ns np)
+//   stick -> Mac: HMAC-SHA256(key, "S" np ns)
+//   then records: u16 length, AES-256-GCM ciphertext, 16-byte tag; the length is the AAD, the nonce
+//   is the 64-bit message counter (little-endian) + 4 zero bytes, one key per direction:
+//   HMAC(key, "1" ns np) stick -> Mac, HMAC(key, "2" ns np) Mac -> stick.
+//   stick -> Mac record: one docs/BT-MIC.md frame.   Mac -> stick record: 'C', status, session (u16).
+
+let wifiPort: UInt16 = UInt16(ProcessInfo.processInfo.environment["BTMIC_WIFI_PORT"] ?? "") ?? 47100
+let wifiKeyMinLength = 12
+
+/// The pairing key: BTMIC_WIFI_KEY, else the first line of ~/.btmic-wifi-key. Nil when missing or too short.
+func wifiPairingKey() -> Data? {
+    var key = ProcessInfo.processInfo.environment["BTMIC_WIFI_KEY"] ?? ""
+    if key.isEmpty {
+        let path = NSHomeDirectory() + "/.btmic-wifi-key"
+        if let s = try? String(contentsOfFile: path, encoding: .utf8) {
+            key = s.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+            if let perm = (try? FileManager.default.attributesOfItem(atPath: path)[.posixPermissions]) as? Int,
+               perm & 0o077 != 0 {
+                log("note: ~/.btmic-wifi-key can be read by other users; run: chmod 600 ~/.btmic-wifi-key")
+            }
+        }
+    }
+    key = key.trimmingCharacters(in: .whitespaces)
+    return key.utf8.count >= wifiKeyMinLength ? Data(key.utf8) : nil
+}
+
+private func wifiMac(_ psk: Data, _ tag: UInt8, _ x: Data, _ y: Data) -> Data {
+    var msg = Data([tag]); msg.append(x); msg.append(y)
+    return Data(HMAC<SHA256>.authenticationCode(for: msg, using: SymmetricKey(data: psk)))
+}
+
+private func wifiNonce(_ n: UInt64) -> AES.GCM.Nonce {
+    var d = Data(count: 12)
+    for i in 0..<8 { d[i] = UInt8((n >> (8 * UInt64(i))) & 0xFF) }
+    return try! AES.GCM.Nonce(data: d)
+}
+
+private enum WifiRead { case data(Data), idle, closed }
+
+/// Reads exactly n bytes. `.idle` only when the read timed out before the first byte.
+private func wifiReadExactly(_ fd: Int32, _ n: Int) -> WifiRead {
+    var buf = [UInt8](repeating: 0, count: n)
+    var got = 0
+    while got < n {
+        let r = buf.withUnsafeMutableBytes { recv(fd, $0.baseAddress! + got, n - got, 0) }
+        if r > 0 { got += r }
+        else if r < 0 && errno == EINTR { continue }
+        else if r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && got == 0 { return .idle }
+        else { return .closed }
+    }
+    return .data(Data(buf))
+}
+
+private func wifiWriteAll(_ fd: Int32, _ data: Data) -> Bool {
+    let total = data.count
+    var sent = 0
+    return data.withUnsafeBytes { raw in
+        while sent < total {
+            let w = send(fd, raw.baseAddress! + sent, total - sent, 0)
+            if w > 0 { sent += w } else if w < 0 && errno == EINTR { continue } else { return false }
+        }
+        return true
+    }
+}
+
+private func wifiSetTimeout(_ fd: Int32, seconds: Int) {
+    var tv = timeval(tv_sec: seconds, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+}
+
+/// A connected, authenticated stick.
+final class WifiLink {
+    let peer: String
+    private let fd: Int32
+    private let txKey: SymmetricKey
+    private let rxKey: SymmetricKey
+    private var txN: UInt64 = 0
+    private var rxN: UInt64 = 0
+    private var alive = true
+    private let lock = NSLock()
+
+    fileprivate init(fd: Int32, peer: String, txKey: Data, rxKey: Data) {
+        self.fd = fd; self.peer = peer
+        self.txKey = SymmetricKey(data: txKey); self.rxKey = SymmetricKey(data: rxKey)
+    }
+
+    /// Mac -> stick: 'C', status, session (u16 LE); session 0 = not about a recording (PING).
+    func send(_ c: Ctrl, session: UInt16?) { sendRecord(controlRecord(c, session: session)) }
+
+    /// One encrypted record to the stick. Counting the nonce and writing happen under one lock so the
+    /// order on the wire is the order of the counter (the stick drops the link otherwise).
+    func sendRecord(_ plain: Data) {
+        lock.lock(); defer { lock.unlock() }
+        guard alive else { return }
+        let n = plain.count + 16
+        let hdr = Data([UInt8(n & 0xFF), UInt8(n >> 8)])
+        guard let box = try? AES.GCM.seal(plain, using: txKey, nonce: wifiNonce(txN), authenticating: hdr) else { return }
+        txN += 1
+        if !wifiWriteAll(fd, hdr + box.ciphertext + box.tag) { alive = false }
+    }
+
+    /// Ends the connection; the reading thread notices and cleans up.
+    func hangUp() { shutdown(fd, SHUT_RDWR) }
+
+    fileprivate func retire() { lock.lock(); alive = false; lock.unlock() }
+
+    /// One decrypted record from the stick.
+    fileprivate func readRecord() -> WifiRead {
+        switch wifiReadExactly(fd, 2) {
+        case .idle: return .idle
+        case .closed: return .closed
+        case .data(let head):
+            let n = Int(head[0]) | Int(head[1]) << 8
+            guard n >= 16 + 12, n <= 16 + 12 + 160 + 8 else {      // nothing the stick sends is outside this
+                log("Wi-Fi: bad record length \(n) from \(peer)"); return .closed
+            }
+            guard case .data(let body) = wifiReadExactly(fd, n) else { return .closed }
+            guard let box = try? AES.GCM.SealedBox(nonce: wifiNonce(rxN), ciphertext: body.prefix(n - 16), tag: body.suffix(16)),
+                  let plain = try? AES.GCM.open(box, using: rxKey, authenticating: head) else {
+                log("Wi-Fi: a record from \(peer) failed authentication; closing"); return .closed
+            }
+            rxN += 1
+            return .data(plain)
+        }
+    }
+}
+
+final class WifiReceiver {
+    private let psk: Data
+    private let port: UInt16
+    // These three are called on the main queue.
+    var onUp: (WifiLink) -> Void = { _ in }
+    var onDown: (WifiLink) -> Void = { _ in }
+    var onFrame: (ParsedFrame) -> Void = { _ in }
+
+    init(psk: Data, port: UInt16) { self.psk = psk; self.port = port }
+
+    func start() throws {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        if fd < 0 { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = 0
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        if bound < 0 || listen(fd, 2) < 0 {
+            let e = errno; close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(e))
+        }
+        Thread.detachNewThread { [self] in
+            while true {
+                var peerAddr = sockaddr_in()
+                var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let cfd = withUnsafeMutablePointer(to: &peerAddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(fd, $0, &len) }
+                }
+                if cfd < 0 { if errno == EINTR { continue }; return }
+                let ip = UInt32(bigEndian: peerAddr.sin_addr.s_addr)
+                let text = String(cString: inet_ntoa(peerAddr.sin_addr))
+                guard Self.isLocalNetwork(ip) else {
+                    log("Wi-Fi: refused \(text) (not a local network address)")
+                    close(cfd); continue
+                }
+                Thread.detachNewThread { self.serve(cfd, peer: text) }
+            }
+        }
+    }
+
+    /// Loopback, private ranges and Tailscale. Defence in depth only: the pairing key is what keeps strangers out.
+    static func isLocalNetwork(_ ip: UInt32) -> Bool {
+        let a = ip >> 24, b = (ip >> 16) & 0xFF
+        return a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && (16...31).contains(b)) || (a == 100 && (64...127).contains(b))
+    }
+
+    private func handshake(_ fd: Int32) -> (stickToMac: Data, macToStick: Data)? {
+        guard case .data(let ns) = wifiReadExactly(fd, 16) else { return nil }
+        var rnd = [UInt8](repeating: 0, count: 16)
+        guard SecRandomCopyBytes(kSecRandomDefault, 16, &rnd) == errSecSuccess else { return nil }
+        let np = Data(rnd)
+        guard wifiWriteAll(fd, np + wifiMac(psk, 0x50, ns, np)) else { return nil }          // "P"
+        guard case .data(let got) = wifiReadExactly(fd, 32) else { return nil }
+        let want = wifiMac(psk, 0x53, np, ns)                                                // "S"
+        var diff: UInt8 = 0
+        for (a, b) in zip(got, want) { diff |= a ^ b }
+        guard diff == 0 else { return nil }
+        return (wifiMac(psk, 0x31, ns, np), wifiMac(psk, 0x32, ns, np))                      // "1", "2"
+    }
+
+    private func serve(_ fd: Int32, peer: String) {
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        wifiSetTimeout(fd, seconds: 5)
+        guard let keys = handshake(fd) else {
+            log("Wi-Fi: refused \(peer): it did not prove it knows the pairing key")
+            close(fd); return
+        }
+        wifiSetTimeout(fd, seconds: 30)   // the stick only talks while recording; our pings keep the link warm
+        let link = WifiLink(fd: fd, peer: peer, txKey: keys.macToStick, rxKey: keys.stickToMac)
+        DispatchQueue.main.async { self.onUp(link) }
+        loop: while true {
+            switch link.readRecord() {
+            case .idle: continue
+            case .closed: break loop
+            case .data(let plain):
+                guard plain.count >= 12, let f = parseFrame([UInt8](plain)) else { break loop }
+                DispatchQueue.main.async { self.onFrame(f) }
+            }
+        }
+        link.retire()
+        close(fd)
+        DispatchQueue.main.async { self.onDown(link) }
     }
 }
 
@@ -753,6 +1271,140 @@ final class Probe: NSObject, CBCentralManagerDelegate {
 }
 
 // MARK: - Entry point
+
+/// `btmic wifi-selftest`: the receiver and a stand-in for the stick (same steps as main/wifimic.c)
+/// talk over loopback; no Bluetooth, no transcription, nothing is pasted.
+func wifiSelfTest() -> Never {
+    let key = Data("selftest-pairing-key-0123".utf8)
+    let wrong = Data("not-the-pairing-key-0000".utf8)
+    let port: UInt16 = 47198
+    final class State { var frames = 0, ends = 0, ups = 0, downs = 0; var link: WifiLink?; var lastCaps: UInt8 = 0 }
+    let pic = renderLine("測試 第3筆 test").flatMap { lineRecord(session: 7, w: $0.w, h: $0.h, bits: $0.bits) }
+    let st = State()
+    let rx = WifiReceiver(psk: key, port: port)
+    rx.onUp = { l in st.ups += 1; st.link = l; l.send(.ping, session: nil) }
+    rx.onDown = { _ in st.downs += 1 }
+    rx.onFrame = { f in
+        st.frames += 1
+        if f.caps != 0 { st.lastCaps = f.caps }
+        if f.type == .end {
+            st.ends += 1
+            for r in wifiReplyRecords(caps: st.lastCaps, outcome: .kept, session: f.session, count: 12, line: pic, legacy: .done) { st.link?.sendRecord(r) }
+        }
+    }
+    do { try rx.start() } catch { fail("cannot listen on \(port): \(error.localizedDescription)") }
+
+    func connectLocal() -> Int32? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        var a = sockaddr_in()
+        a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); a.sin_family = sa_family_t(AF_INET)
+        a.sin_port = port.bigEndian; a.sin_addr.s_addr = UInt32(0x7F000001).bigEndian
+        let rc = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+        if rc < 0 { close(fd); return nil }
+        wifiSetTimeout(fd, seconds: 3)
+        return fd
+    }
+
+    /// The stick's side. checkPC = false skips the check of the PC's proof (to see the PC refuse us).
+    func stick(key k: Data, checkPC: Bool, frames: Int, caps: UInt8 = 0, expect: Int = 2) -> (connected: Bool, ctrl: [[UInt8]]) {
+        guard let fd = connectLocal() else { return (false, []) }
+        defer { close(fd) }
+        var r = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, 16, &r)
+        let ns = Data(r)
+        guard wifiWriteAll(fd, ns), case .data(let resp) = wifiReadExactly(fd, 48) else { return (false, []) }
+        let np = Data(resp.prefix(16))
+        if checkPC && Data(resp.suffix(32)) != wifiMac(k, 0x50, ns, np) { return (false, []) }
+        guard wifiWriteAll(fd, wifiMac(k, 0x53, np, ns)) else { return (false, []) }
+        let tx = SymmetricKey(data: wifiMac(k, 0x31, ns, np)), rxk = SymmetricKey(data: wifiMac(k, 0x32, ns, np))
+        var txN: UInt64 = 0
+        func put(_ f: [UInt8]) {
+            let n = f.count + 16
+            let hdr = Data([UInt8(n & 0xFF), UInt8(n >> 8)])
+            guard let box = try? AES.GCM.seal(Data(f), using: tx, nonce: wifiNonce(txN), authenticating: hdr) else { return }
+            txN += 1
+            _ = wifiWriteAll(fd, hdr + box.ciphertext + box.tag)
+        }
+        var enc = AdpcmState()
+        put(makeFrame(type: .start, session: 7, seq: 0, pcm: [], state: &enc, caps: caps))
+        for i in 1...max(frames, 1) {
+            put(makeFrame(type: .audio, session: 7, seq: UInt16(i), pcm: [Int16](repeating: 1000, count: samplesPerFrame), state: &enc, caps: caps))
+        }
+        put(makeFrame(type: .end, session: 7, seq: UInt16(frames + 1), pcm: [], state: &enc, caps: caps))
+        var got: [[UInt8]] = []
+        var rxN: UInt64 = 0
+        while case .data(let head) = wifiReadExactly(fd, 2) {
+            let n = Int(head[0]) | Int(head[1]) << 8
+            guard case .data(let body) = wifiReadExactly(fd, n),
+                  let box = try? AES.GCM.SealedBox(nonce: wifiNonce(rxN), ciphertext: body.prefix(n - 16), tag: body.suffix(16)),
+                  let plain = try? AES.GCM.open(box, using: rxk, authenticating: head) else { break }
+            rxN += 1
+            got.append([UInt8](plain))
+            if got.count >= expect { break }
+        }
+        return (true, got)
+    }
+
+    var good: (connected: Bool, ctrl: [[UInt8]]) = (false, [])
+    var withResult: (connected: Bool, ctrl: [[UInt8]]) = (false, [])
+    var withLine: (connected: Bool, ctrl: [[UInt8]]) = (false, [])
+    var wrongStrict = (connected: true, ctrl: [[UInt8]]())
+    var wrongLenient = (connected: true, ctrl: [[UInt8]]())
+    let done = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+        good = stick(key: key, checkPC: true, frames: 30)                                  // an old stick: caps 0
+        withResult = stick(key: key, checkPC: true, frames: 30, caps: capsResult, expect: 3)   // PING, R, C
+        withLine = stick(key: key, checkPC: true, frames: 30, caps: capsResult | capsLine, expect: 4)   // PING, R, L, C
+        wrongStrict = stick(key: wrong, checkPC: true, frames: 5)
+        wrongLenient = stick(key: wrong, checkPC: false, frames: 5)
+        done.signal()
+    }
+    let deadline = Date().addingTimeInterval(20)
+    while done.wait(timeout: .now()) == .timedOut && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+
+    var failures: [String] = []
+    func check(_ ok: Bool, _ what: String) { print((ok ? "ok   " : "FAIL ") + what); if !ok { failures.append(what) } }
+    check(good.connected, "stick with the right key connects")
+    check(st.frames == 96 && st.ends == 3, "receiver got start + 30 audio + end, three times (\(st.frames) frames, \(st.ends) ends)")
+    check(good.ctrl.first == [0x43, 5, 0, 0], "stick got the PING record")
+    check(good.ctrl == [[0x43, 5, 0, 0], [0x43, 2, 7, 0]], "an old stick (caps 0) gets only the old status records, none longer than 8 bytes")
+    check(withResult.ctrl == [[0x43, 5, 0, 0], [0x52, 1, 7, 0, 12, 0], [0x43, 2, 7, 0]], "caps 1: PING, R(kept, 12), DONE in that order")
+    check(withLine.ctrl.count == 4 && withLine.ctrl[1] == [0x52, 1, 7, 0, 12, 0] && withLine.ctrl[2].first == 0x4C
+          && withLine.ctrl[2].count == 6 + 16 * 16 && Array(withLine.ctrl[2][1...5]) == [7, 0, 128, 16, 0] && withLine.ctrl[3] == [0x43, 2, 7, 0],
+          "caps 3: PING, R, L (128x16 picture), DONE")
+    check(pic != nil && withLine.ctrl.count == 4 && withLine.ctrl[2].dropFirst(6).contains { $0 != 0 }, "the picture has lit pixels")
+    check(!wrongStrict.connected, "stick with a wrong key notices the PC does not match")
+    check(wrongLenient.ctrl.isEmpty && st.ups == 3, "PC refuses a stick with a wrong key (links up: \(st.ups))")
+    check(st.frames == 96, "refused sticks delivered no frames")
+    // the pure parts
+    check(resultRecord(.notPasted, session: 0x1234, count: 1500) == Data([0x52, 5, 0x34, 0x12, 0xE7, 0x03]), "R record layout, count capped at 999")
+    check(lineRecord(session: 1, w: 12, h: 16, bits: [UInt8](repeating: 0, count: 32)) == nil
+          && lineRecord(session: 1, w: 128, h: 33, bits: [UInt8](repeating: 0, count: 16 * 33)) == nil
+          && lineRecord(session: 1, w: 128, h: 16, bits: [UInt8](repeating: 0, count: 5)) == nil, "bad picture sizes are refused")
+    check(wifiReplyRecords(caps: 3, outcome: .failed, session: 1, count: 4, line: pic, legacy: .err).count == 2, "no picture for a failed take")
+    check(wifiReplyRecords(caps: 0, outcome: .kept, session: 1, count: 4, line: pic, legacy: nil).isEmpty, "caps 0 and no status: nothing is sent")
+    let cpath = NSTemporaryDirectory() + "btmic-count-selftest-\(getpid())"
+    defer { try? FileManager.default.removeItem(atPath: cpath) }
+    var clock = ISO8601DateFormatter().date(from: "2026-11-11T10:00:00+08:00")!
+    let counter = DayCounter(path: cpath, startHour: 4, now: { clock })
+    check(counter.current() == 0 && counter.bump() == 1 && counter.bump() == 2, "counter starts at 0 and counts up")
+    clock = ISO8601DateFormatter().date(from: "2026-11-12T02:30:00+08:00")!
+    check(counter.current() == 2, "02:30 still belongs to the day before (day starts at 04:00)")
+    clock = ISO8601DateFormatter().date(from: "2026-11-12T04:30:00+08:00")!
+    check(counter.current() == 0 && counter.bump() == 1, "after 04:00 a new day starts at 1")
+    let body = (try? String(contentsOfFile: cpath, encoding: .utf8)) ?? ""
+    check(body.range(of: #"^\d{4}-\d{2}-\d{2} \d+\n$"#, options: .regularExpression) != nil, "count file holds only a date and a number")
+    check(((try? FileManager.default.attributesOfItem(atPath: cpath)[.posixPermissions]) as? Int) == 0o600, "count file is 0600")
+    check(WifiReceiver.isLocalNetwork(0xC0A80170) && !WifiReceiver.isLocalNetwork(0x08080808), "address filter")
+    if ProcessInfo.processInfo.environment["BTMIC_SELFTEST_PIC"] == "1", let p = pic {     // what the stick would draw
+        for y in 0..<16 {
+            print(String((0..<128).map { x in p[6 + y * 16 + x / 8] & (0x80 >> UInt8(x % 8)) != 0 ? "#" : "." }))
+        }
+    }
+    print(failures.isEmpty ? "wifi selftest passed" : "wifi selftest FAILED: \(failures.count)")
+    exit(failures.isEmpty ? 0 : 1)
+}
 
 func fail(_ s: String) -> Never { FileHandle.standardError.write(Data((s + "\n").utf8)); exit(1) }
 
@@ -805,6 +1457,8 @@ case "selftest":
         if args.contains("--paste") { deliver(text, pressReturn: false) }
         print("temp: \(tmp.path)   (move to Trash when done)")
     } catch { fail("error: \(error.localizedDescription)") }
+case "wifi-selftest":
+    wifiSelfTest()
 case "probe":
     let probe = Probe()
     withExtendedLifetime(probe) { RunLoop.main.run() }
@@ -817,7 +1471,28 @@ case "listen":
         log("note: no Accessibility permission, text will be copied but not pasted")
     }
     let listener = Listener(pressReturn: ProcessInfo.processInfo.environment["BTMIC_ENTER"] == "1")
-    withExtendedLifetime(listener) { RunLoop.main.run() }
+    // Notes that could not reach Memos earlier (offline, server down) are retried every 5 minutes.
+    let memosRetry = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { _ in MemosOutbox.flush() }
+    MemosOutbox.flush()
+    withExtendedLifetime((listener, memosRetry)) { RunLoop.main.run() }
+case "memos":
+    // `btmic memos send <text>`: queue a note exactly as a stored recording would and upload it.
+    // `btmic memos flush`: retry what is queued. Both need the Memos URL and the keychain token.
+    guard MemosOutbox.baseURL() != nil else { fail("memos: set BTMIC_MEMOS_URL or ~/.btmic-memos-url (https://...)") }
+    let sub = args.count >= 2 ? args[1] : ""
+    let done = DispatchSemaphore(value: 0)
+    if sub == "send", args.count >= 3 {
+        let text = args[2...].joined(separator: " ")
+        MemosOutbox.enqueue(text, inboxID: InboxStore.makeID(text))
+        MemosOutbox.flush { done.signal() }
+    } else if sub == "flush" {
+        MemosOutbox.flush { done.signal() }
+    } else {
+        fail("usage: btmic memos send <text> | memos flush")
+    }
+    done.wait()
+    let left = ((try? FileManager.default.contentsOfDirectory(atPath: MemosOutbox.dir)) ?? []).filter { $0.hasSuffix(".json") }.count
+    print("memos outbox: \(left) left")
 default:
-    fail("usage: btmic selftest <wav> [--paste] | listen | inbox ...")
+    fail("usage: btmic selftest <wav> [--paste] | listen | inbox ... | memos send <text> | memos flush")
 }

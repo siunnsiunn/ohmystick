@@ -14,7 +14,6 @@
 #define BEEP_OFF_MS  140
 
 static i2s_chan_handle_t s_tx = NULL;
-static volatile int s_beeps_left = 0;
 static bool s_busy = false;
 volatile int g_beep_dbg = 0;
 
@@ -53,6 +52,31 @@ static void dac_off(void)
     codec_mic_regs();
 }
 
+// A beep is a short list of notes; the task plays them 100 ms at a time so a cancel is noticed quickly.
+typedef struct { uint16_t hz, on_ms, off_ms; } note_t;
+#define MAX_NOTES 4
+static note_t s_notes[MAX_NOTES];
+static volatile int s_n_notes = 0;
+static volatile bool s_cancel = false;
+
+// One tone (hz = 0: silence) of `ms` milliseconds with 40 ms soft attack and release.
+static void write_tone(int hz, int ms)
+{
+    static int16_t buf[AUDIO_SAMPLE_RATE / 10 * 2];
+    const int per = AUDIO_SAMPLE_RATE / 1000;
+    const int total = ms * per, ramp = AUDIO_SAMPLE_RATE / 25;
+    for (int base = 0; base < total && !s_cancel; base += AUDIO_SAMPLE_RATE / 10) {
+        int n = total - base < AUDIO_SAMPLE_RATE / 10 ? total - base : AUDIO_SAMPLE_RATE / 10;
+        for (int i = 0; i < n; i++) {
+            int t = base + i;
+            float env = !hz ? 0.f : (t < ramp ? (float)t / ramp : (total - t < ramp ? (float)(total - t) / ramp : 1.f));
+            buf[2 * i] = buf[2 * i + 1] = (int16_t)(BEEP_AMP * env * sinf(2.f * (float)M_PI * hz * t / AUDIO_SAMPLE_RATE));
+        }
+        size_t w = 0;
+        i2s_channel_write(s_tx, buf, (size_t)n * 4, &w, 500);
+    }
+}
+
 static void beep_task(void *arg)
 {
     (void)arg;
@@ -64,41 +88,50 @@ static void beep_task(void *arg)
         dac_on();
         pmic_speaker(true);
         vTaskDelay(pdMS_TO_TICKS(30));
-        static int16_t buf[AUDIO_SAMPLE_RATE / 10 * 2];      // 100 ms, left and right the same
-        const int n = AUDIO_SAMPLE_RATE / 10;
-        while (s_beeps_left > 0) {
-            for (int ms = 0; ms < BEEP_ON_MS; ms += 100) {
-                for (int i = 0; i < n; i++) {
-                    int t = ms * (AUDIO_SAMPLE_RATE / 1000) + i;                          // sample index in this beep
-                    int total = BEEP_ON_MS * (AUDIO_SAMPLE_RATE / 1000), ramp = AUDIO_SAMPLE_RATE / 25;    // 40 ms ramps: soft attack and release
-                    float env = t >= total ? 0.f : (t < ramp ? (float)t / ramp : (total - t < ramp ? (float)(total - t) / ramp : 1.f));
-                    buf[2 * i] = buf[2 * i + 1] = (int16_t)(BEEP_AMP * env * sinf(2.f * (float)M_PI * BEEP_HZ * t / AUDIO_SAMPLE_RATE));
-                }
-                size_t w = 0;
-                i2s_channel_write(s_tx, buf, sizeof(buf), &w, 500);
-            }
-            memset(buf, 0, sizeof(buf));
-            for (int ms = 0; ms < BEEP_OFF_MS; ms += 100) {
-                size_t w = 0;
-                i2s_channel_write(s_tx, buf, sizeof(buf), &w, 500);
-            }
-            s_beeps_left--;
+        for (int i = 0; i < s_n_notes && !s_cancel; i++) {
+            write_tone(s_notes[i].hz, s_notes[i].on_ms);
+            if (s_notes[i].off_ms) write_tone(0, s_notes[i].off_ms);
         }
         pmic_speaker(false);
-        dac_off();
+        dac_off();                                   // puts the microphone registers back
         i2s_channel_disable(s_tx);
         g_beep_dbg = 4;
     }
     if (g_beep_dbg < 4) ESP_LOGW(TAG, "beep not played: stage %d, %s", g_beep_dbg, esp_err_to_name(e));
-    s_beeps_left = 0;
+    s_n_notes = 0;
     s_busy = false;
     vTaskDelete(NULL);
 }
 
-void beep_play(int count)
+static void play(const note_t *notes, int n)
 {
-    if (s_busy || count <= 0) return;
+    if (s_busy || n <= 0 || n > MAX_NOTES) return;
     s_busy = true;
-    s_beeps_left = count;
+    s_cancel = false;
+    for (int i = 0; i < n; i++) s_notes[i] = notes[i];
+    s_n_notes = n;
     if (xTaskCreate(beep_task, "beep", 4096, NULL, 3, NULL) != pdPASS) s_busy = false;
 }
+
+void beep_play(int count)
+{
+    note_t nn[MAX_NOTES];
+    if (count > MAX_NOTES) count = MAX_NOTES;
+    for (int i = 0; i < count; i++) nn[i] = (note_t){ BEEP_HZ, BEEP_ON_MS, BEEP_OFF_MS };
+    play(nn, count);
+}
+
+void beep_ok(void)                                  // rising pair: written down
+{
+    static const note_t n[] = { { 660, 90, 20 }, { 990, 140, 0 } };
+    play(n, 2);
+}
+
+void beep_fail(void)                                // two low beeps: something did not work
+{
+    static const note_t n[] = { { 440, 180, 100 }, { 440, 180, 0 } };
+    play(n, 2);
+}
+
+bool beep_busy(void)   { return s_busy; }
+void beep_cancel(void) { if (s_busy) s_cancel = true; }

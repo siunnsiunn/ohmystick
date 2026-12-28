@@ -55,3 +55,14 @@ launchctl kickstart -k gui/$(id -u)/local.btmic
 ```
 
 或在 LaunchAgent 的環境變數設 `BTMIC_CLOUD_DIR`。關閉：刪掉 `~/.btmic-cloud-dir`。注意：開啟後語音筆記的內容會進 iCloud，看診口述請走 WHISPER 而不是 NOTE。
+
+## 已實作：上傳到 Memos（選用，預設關閉）
+
+`btmic` 存好本機收件夾之後，若設定了 Memos 網址，就把文字加上 `#語音備忘` 標籤，建成一筆私人 memo（Memos 26.x 的 `POST /api/memos`）。
+
+- 開啟：`echo 'https://memos.example.com' > ~/.btmic-memos-url`，再重啟 btmic。關閉：刪掉這個檔。
+- 權杖：在 Memos 設定建立個人存取權杖，存進鑰匙圈（服務名稱是「主機名稱-pat」，帳號 btmic）：
+  `security add-generic-password -U -a btmic -s memos.example.com-pat -w`
+- 先寫進 `~/.btmic-memos-outbox/`（0600）再上傳，失敗不影響本機儲存與回 DONE；每 5 分鐘重試一次。
+- memo ID 由收件夾 ID 推出（`btmic-日期-時間-雜湊`），重送時伺服器回 409，直接從 outbox 刪掉，不會重複。
+- 手動測試：`btmic memos send <文字>`；手動重試：`btmic memos flush`。記錄只寫字數。
