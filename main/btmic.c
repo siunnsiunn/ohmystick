@@ -2,6 +2,8 @@
 #include "esp_random.h"
 #include "inbox.h"
 #include "stick_msg.h"
+#include "take.h"
+#include "wifimic.h"
 #include "vox_config.h"
 extern volatile bool g_imu_mute;                   // imu.c: lying flat on the table
 
@@ -11,6 +13,7 @@ bool beep_busy(void);     // beep.c: the beep task has not put the microphone re
 #include <string.h>
 
 #include "esp_attr.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -49,7 +52,7 @@ static const ble_uuid128_t k_ctrl_uuid  = VOX_UUID(0x02);
 #define LIVE_WAIT_MS      60000                    // a live take with no answer after this long: "not sure"
 
 enum { TYPE_AUDIO = 1, TYPE_END = 2, TYPE_START = 3 };
-enum { CTRL_BUSY = 1, CTRL_DONE = 2, CTRL_ERR = 3, CTRL_FULL = 4 /* local only */, CTRL_UNSURE = 0x20 /* local only */, CTRL_PING = 5, CTRL_RETRY = 6 /* Mac: stored recording incomplete, send again */ };
+enum { CTRL_BUSY = 1, CTRL_DONE = 2, CTRL_ERR = 3, CTRL_FULL = 4 /* local only */, CTRL_UNSURE = 0x20, CTRL_SAVED = 0x21, CTRL_SHORT = 0x22 /* local only */, CTRL_PING = 5, CTRL_RETRY = 6 /* Mac: stored recording incomplete, send again */ };
 #define PEER_ALIVE_MS     6000                     // no heartbeat for this long = no Mac listening
 #define FLAG_OFFLINE      0x01                     // frame header byte 7: stored recording
 
@@ -77,6 +80,7 @@ static volatile uint16_t s_res_sess = 0;
 static volatile uint8_t  s_res_seq = 0;
 static volatile uint16_t s_live_sess = 0;          // session of the last live take, 0 = none waiting or it was a stored one
 static volatile bool     s_take_flat = false;      // the last live take was lying flat (muted)
+static volatile bool     s_link_broke = false;     // the link went away during the live take being recorded
 static volatile bool     s_live_wait = false;      // a live take was sent and no DONE/ERR has come back
 static TickType_t        s_live_wait_until = 0;
 static volatile uint16_t s_retry_sess = 0;         // Mac asked for this session to be sent again
@@ -122,6 +126,8 @@ uint8_t vox_adpcm_encode(int16_t sample, vox_adpcm_t *s)
     return (uint8_t)code;
 }
 
+static uint32_t now_ms(void) { return (uint32_t)pdTICKS_TO_MS(xTaskGetTickCount()); }
+
 // ---- GATT ------------------------------------------------------------------
 static int audio_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
@@ -142,6 +148,7 @@ static int ctrl_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
     stick_result_t res;
     if (stick_msg_result(buf, len, &res)) {
         s_res = res.outcome; s_res_count = res.count; s_res_sess = res.session;
+        take_answer(TAKE_BLE, res.session, res.outcome == OUT_FAILED);   // no text: the stick keeps the audio and tries again
         s_res_seq++;
         return 0;
     }
@@ -161,6 +168,13 @@ static int ctrl_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
     if (b == CTRL_BUSY || b == CTRL_DONE || b == CTRL_ERR) {
         s_ctrl_session = sess;
         s_ctrl_status = b;
+        uint16_t live = sess ? sess : s_live_sess;
+        if (b == CTRL_BUSY) {
+            take_busy(TAKE_BLE, live, now_ms());
+            if (live == s_live_sess) s_live_wait_until = xTaskGetTickCount() + pdMS_TO_TICKS(LIVE_WAIT_MS);
+        } else {
+            take_answer(TAKE_BLE, live, false);
+        }
         uint32_t hold = b == CTRL_BUSY ? BUSY_HOLD_MS : STATUS_HOLD_MS;
         if (b != CTRL_BUSY && s_res && sess == s_res_sess) hold = s_res == OUT_KEPT ? KEPT_HOLD_MS : FAIL_HOLD_MS;
         s_ctrl_until = xTaskGetTickCount() + pdMS_TO_TICKS(hold);
@@ -228,7 +242,8 @@ void btmic_on_disconnect(void)
     s_link_ok = false;
     s_sub = false;
     s_ping_seen = false;
-    if (!s_rec_offline) s_recording = false;       // a recording to flash does not need the link
+    s_link_broke = true;                           // a take in progress goes on into RAM and is kept as a note
+    take_link_lost(TAKE_BLE);
     s_conn = BLE_HS_CONN_HANDLE_NONE;
 }
 
@@ -308,6 +323,13 @@ static uint16_t next_session(void)
     return s ? s : 1;
 }
 
+static void show_local(uint8_t st)
+{
+    s_ctrl_session = 0;
+    s_ctrl_status = st;
+    s_ctrl_until = xTaskGetTickCount() + pdMS_TO_TICKS(st == CTRL_UNSURE ? FAIL_HOLD_MS : STATUS_HOLD_MS);
+}
+
 static void record_session(void)
 {
     vox_crumb = 10;
@@ -319,6 +341,7 @@ static void record_session(void)
     uint16_t seq = 0;
     int dropped = 0;
     int live_frames = 0, flat_frames = 0;
+    int take = -1;                                 // the copy in RAM of a live take
 
     // A beep from the last result may still be playing; the microphone registers are only back once
     // it ends. Cut it short and throw away what the microphone gave meanwhile.
@@ -327,12 +350,14 @@ static void record_session(void)
     if (s_reader) s_reader(pcm, SAMPLES_PER_FRAME);
 
     if (off) {
-        if (!inbox_begin()) { s_recording = false; return; }
+        if (!inbox_begin()) { show_local(CTRL_FULL); s_recording = false; take_pause(false); return; }
     } else {
         s_session = next_session();
         s_res = 0;
         s_live_sess = 0;
         s_live_wait = false;
+        s_link_broke = false;
+        take = take_begin(TAKE_BLE, s_session);
         fill_header(frame, TYPE_START, seq++, 0, 0, flags);
         if (!send_frame(frame, HEADER_LEN)) dropped++;
     }
@@ -362,6 +387,8 @@ static void record_session(void)
             seq++;
         } else {
             fill_header(frame, TYPE_AUDIO, seq++, pred0, idx0, flags);
+            take_add(take, (int16_t)pred0, (uint8_t)idx0, data);
+            if (s_link_broke && take < 0) break;   // nowhere to put it
             if (!send_frame(frame, FRAME_LEN)) dropped++;
         }
     }
@@ -372,19 +399,29 @@ static void record_session(void)
     if (off) {
         bool ok = inbox_finish();
         ESP_LOGI(TAG, "offline recording %s: %u frames", ok ? "saved" : "discarded", seq);
+        show_local(ok ? CTRL_SAVED : CTRL_SHORT);
+    } else if (s_link_broke) {
+        if (s_take_flat) take_drop(take); else take_keep(take);
+        s_live_sess = 0;
+        show_local(CTRL_UNSURE);
     } else {
+        s_live_sess = s_session;                        // before the end frame: the answer can be quick
+        if (s_take_flat) take_drop(take); else take_sent(take, now_ms());
         send_end(frame, seq, flags);
-        s_live_sess = s_session;
         s_live_wait = true;
         s_live_wait_until = xTaskGetTickCount() + pdMS_TO_TICKS(LIVE_WAIT_MS);
         ESP_LOGI(TAG, "session %u: %u frames, %d dropped", s_session, seq, dropped);
     }
+    take_pause(false);
 }
 
 // Uploads the oldest stored recording. Returns when it is acknowledged, the
 // link goes away, or the user starts recording (the slot then stays queued).
+static int s_sync_slot = -1;                       // the note being sent (claimed in the store)
 static void sync_fail(uint8_t reason)
 {
+    inbox_unclaim(s_sync_slot);
+    s_sync_slot = -1;
     s_syncing = false;
     s_sync_reason = reason;
     s_sync_retry_at = xTaskGetTickCount() + pdMS_TO_TICKS(5000);   // no retry storms
@@ -393,11 +430,12 @@ static void sync_fail(uint8_t reason)
 static void sync_step(void)
 {
     if (s_ack_slot >= 0) return;                       // sent already, waiting for the Mac
-    if (!s_sync_ok || s_recording || !link_ready() || inbox_pending() == 0) { s_syncing = false; return; }
+    if (!s_sync_ok || s_recording || wifimic_recording() || !link_ready() || inbox_pending() == 0) { s_syncing = false; return; }
     if ((int32_t)(xTaskGetTickCount() - s_sync_retry_at) < 0) return;
     if (s_ctrl_status == CTRL_BUSY && (int32_t)(xTaskGetTickCount() - s_ctrl_until) < 0) return;   // Mac is busy
     int slot; uint32_t nf;
-    if (!inbox_oldest(&slot, &nf)) { s_syncing = false; return; }
+    if (!inbox_claim(&slot, &nf)) { s_syncing = false; return; }
+    s_sync_slot = slot;
 
     static uint8_t frame[FRAME_LEN];
     vox_crumb = 30;
@@ -444,6 +482,7 @@ static void ack_service(void)
         inbox_delete(s_ack_slot);
         ESP_LOGI(TAG, "slot %d uploaded", s_ack_slot);
         s_ack_slot = -1;
+        s_sync_slot = -1;
         s_syncing = false;
         s_sync_reason = 5;
         return;
@@ -470,6 +509,8 @@ static void rec_task(void *arg)
         vox_hb_rec++;
         link_refresh();
         ack_service();
+        take_expire(now_ms(), LIVE_WAIT_MS);
+        if (!s_recording && !wifimic_recording() && take_flush_pending()) take_flush();
         if (s_live_wait && s_ack_slot < 0 && (int32_t)(xTaskGetTickCount() - s_live_wait_until) >= 0) {
             s_live_wait = false;
             s_ctrl_status = CTRL_UNSURE;
@@ -480,7 +521,7 @@ static void rec_task(void *arg)
         TickType_t wait = (s_maint_ok && inbox_maintain_needed()) ? pdMS_TO_TICKS(60) : pdMS_TO_TICKS(1000);
         if (s_sub && wait > pdMS_TO_TICKS(200)) wait = pdMS_TO_TICKS(200);
         if (ulTaskNotifyTake(pdTRUE, wait) == 0) {
-            if (s_maint_ok && !s_recording) { vox_crumb = 20; inbox_maintain(); }
+            if (s_maint_ok && !s_recording && !wifimic_recording()) { vox_crumb = 20; inbox_maintain(); }
             vox_crumb = 0;
             sync_step();
             continue;
@@ -494,6 +535,10 @@ void btmic_init(btmic_read_fn reader)
     s_reader = reader;
     s_session = (uint16_t)esp_random();
     inbox_init();
+    size_t bytes = (size_t)TAKE_COUNT * TAKE_MAX_FRAMES * TAKE_FRAME;           // about 1.5 MB of the 8 MB PSRAM
+    void *mem = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
+    if (!mem) ESP_LOGE(TAG, "no PSRAM for live takes: they are only streamed");
+    take_init(mem, mem ? bytes : 0);
     if (!s_task) xTaskCreate(rec_task, "btmic", 6144, NULL, 5, &s_task);
 }
 
@@ -525,17 +570,10 @@ bool btmic_start(bool offline)
 {
     if (s_recording || !s_task) return false;
     beep_cancel();                                     // a result beep must not hold up the next take
-    if (offline) {
-        if (!inbox_has_free()) {                 // no erased slot (yet)
-            s_ctrl_status = CTRL_FULL;
-            s_ctrl_until = xTaskGetTickCount() + pdMS_TO_TICKS(STATUS_HOLD_MS);
-            return false;
-        }
-        s_rec_offline = true;
-    } else {
-        if (!link_ready()) return false;         // live needs the Mac helper listening
-        s_rec_offline = false;
-    }
+    if (!offline && !link_ready()) offline = true;     // no Mac: keep it as a note instead of refusing
+    if (offline && inbox_room() != INBOX_ROOM_OK) { show_local(CTRL_FULL); return false; }
+    s_rec_offline = offline;
+    take_pause(true);                                  // stop moving old takes to flash: the microphone comes first
     s_ctrl_status = 0;
     s_recording = true;
     xTaskNotifyGive(s_task);
@@ -563,6 +601,8 @@ btmic_ui_t btmic_ui_state(void)
             if (s_res && s_res_sess == s_ctrl_session) return s_res == OUT_KEPT ? BTMIC_UI_KEPT : BTMIC_UI_ERR;
             return BTMIC_UI_DONE;
         case CTRL_FULL: return BTMIC_UI_FULL;
+        case CTRL_SAVED: return BTMIC_UI_SAVED;
+        case CTRL_SHORT: return BTMIC_UI_SHORT;
         default:        return BTMIC_UI_ERR;
         }
     }
