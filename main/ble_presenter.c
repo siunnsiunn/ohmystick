@@ -11,6 +11,9 @@
 #include "host/util/util.h"
 #include "services/gap/ble_svc_gap.h"
 #include "ble_presenter.h"
+#include "wifimic.h"
+#include "btmic.h"
+#include "nvs.h"
 
 static const char *TAG = "ble_pres";
 
@@ -127,6 +130,19 @@ static void start_task(void *arg)
     vTaskDelete(NULL);
 }
 
+// NimBLE keeps its pairings in this namespace (ble_store_nvs.c); an empty one means nothing was ever paired.
+bool vox_ble_bonded(void)
+{
+    nvs_handle_t h;
+    size_t n = 0;
+    if (nvs_open("nimble_bond", NVS_READONLY, &h) != ESP_OK) return false;
+    esp_err_t e = nvs_get_used_entry_count(h, &n);
+    nvs_close(h);
+    return e == ESP_OK && n > 0;
+}
+
+const char *ble_presenter_name(void) { return VOX_BLE_NAME; }
+
 // BLE/NimBLE init needs far more stack than the 2 KB button task has.
 void ble_presenter_start_async(void)
 {
@@ -138,6 +154,7 @@ void ble_presenter_start_async(void)
 #endif
     if (requested) return;
     requested = true;
+    wifimic_ble_starting();
     if (xTaskCreate(start_task, "ble_start", 6144, NULL, 4, NULL) != pdPASS) {
         requested = false;
         ESP_LOGE(TAG, "ble start task create failed");

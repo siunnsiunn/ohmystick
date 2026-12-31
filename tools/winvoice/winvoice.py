@@ -84,6 +84,8 @@ DEFAULTS = {
     "day_start_hour": "4",
     "stick_preview": "false",
     "preview_font": "C:/Windows/Fonts/msjh.ttc",
+    "stick_notes": "false",
+    "notes_file": "",
 }
 
 
@@ -122,6 +124,8 @@ class Config:
         self.day_start_hour = max(0, min(s.getint("day_start_hour"), 12))
         self.stick_preview = s.getboolean("stick_preview")
         self.preview_font = s.get("preview_font").strip()
+        self.stick_notes = s.getboolean("stick_notes")
+        self.notes_file = s.get("notes_file").strip() or os.path.join(os.path.expanduser("~"), "winvoice-notes.md")
         if self.backend == "short":
             # The short-audio API rejects anything over 60 s.
             self.max_seconds = min(self.max_seconds, 58)
@@ -409,12 +413,22 @@ ADPCM_STEP = (
 ADPCM_INDEX = (-1, -1, -1, -1, 2, 4, 6, 8) * 2
 
 FRAME_AUDIO, FRAME_END, FRAME_START = 1, 2, 3
-CTRL_BUSY, CTRL_DONE, CTRL_ERR, CTRL_PING = 1, 2, 3, 5
+CTRL_BUSY, CTRL_DONE, CTRL_ERR, CTRL_PING, CTRL_RETRY = 1, 2, 3, 5, 6
+FLAG_OFFLINE = 0x01   # frame byte 7: a note stored on the stick, to be filed and never pasted
+PEER_STORES = 0x0001  # in the session field of a PING: "I file stored notes" (older sticks ignore it)
 
 # What the stick is told after a take (docs/BT-MIC.md v1.4, main/stick_msg.h). It announces what it
 # understands in byte 11 of every frame (caps); an old stick sends 0 and only ever gets the CTRL status.
 CAPS_RESULT, CAPS_LINE = 0x01, 0x02
 OUT_KEPT, OUT_SILENT, OUT_FAILED, OUT_EMPTY, OUT_NOT_PASTED = 1, 2, 3, 4, 5
+
+
+def find_reply(query: bytes, psk: bytes, port: int) -> bytes | None:
+    """The answer to a stick that broadcasts "which computer knows my pairing key?" (main/setup_util.h)."""
+    if len(query) != 21 or query[:5] != b"OMSQ1":
+        return None
+    p = struct.pack("<H", port)
+    return b"OMSR1" + p + _wifi_mac(psk, b"D", query[5:], p)
 
 
 def control_record(status: int, session: int) -> bytes:
@@ -568,6 +582,22 @@ class StickServer:
         srv.listen(2)
         log.info("waiting for the stick on TCP port %d", self.cfg.wifi_port)
         threading.Thread(target=self._accept, args=(srv,), daemon=True).start()
+        try:  # lets the stick find this PC without anybody typing an address
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp.bind(("0.0.0.0", self.cfg.wifi_port))
+            threading.Thread(target=self._answer_finders, args=(udp,), daemon=True).start()
+        except OSError as e:
+            log.warning("cannot answer the stick's search on UDP port %d: %s", self.cfg.wifi_port, e)
+
+    def _answer_finders(self, udp: socket.socket) -> None:
+        while True:
+            try:
+                query, addr = udp.recvfrom(64)
+                answer = find_reply(query, self.cfg.wifi_key.encode(), self.cfg.wifi_port)
+                if answer and self._allowed(addr[0]):
+                    udp.sendto(answer, addr)
+            except OSError:  # Windows reports an unreachable earlier receiver here
+                time.sleep(0.1)
 
     def _allowed(self, ip: str) -> bool:
         addr = ipaddress.ip_address(ip)
@@ -637,12 +667,13 @@ class StickServer:
 
         def pinger() -> None:
             while alive.is_set():
-                send_ctrl(CTRL_PING, 0)
+                send_ctrl(CTRL_PING, PEER_STORES if self.cfg.stick_notes else 0)
                 time.sleep(2)
 
         threading.Thread(target=pinger, daemon=True).start()
         session, pcm, expect, lost, t_start = None, bytearray(), 0, 0, 0.0
         caps = 0
+        stored = False
         try:
             conn.settimeout(30)  # the stick only talks while recording; pings keep TCP alive
             while alive.is_set():
@@ -672,6 +703,7 @@ class StickServer:
                     caps = frame[11]
                 if ftype == FRAME_START:
                     session, pcm, expect, lost, t_start = sess, bytearray(), 1, 0, time.monotonic()
+                    stored = bool(flags & FLAG_OFFLINE)
                 elif ftype == FRAME_AUDIO and sess == session:
                     if seq > expect:  # TCP should never lose frames; keep the timing if it does
                         lost += seq - expect
@@ -688,6 +720,7 @@ class StickServer:
                         send_records(reply_records(c_, outcome, s_, count, line, legacy))
 
                     stats["caps"] = caps
+                    stats["stored"] = stored
                     self.on_recording(bytes(pcm), reply, stats)
                     session = None
         except OSError as e:
@@ -915,6 +948,13 @@ HOTKEY_TOGGLE, HOTKEY_QUIT = 1, 2
 MSG_TOGGLE = 0x8000 + 1  # WM_APP + 1, posted by the max-length timer
 
 
+def save_note(path: str, text: str) -> None:
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(f"## {datetime.datetime.now():%Y-%m-%d %H:%M}\n\n{text}\n\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
 class App:
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -953,7 +993,7 @@ class App:
             pcm = self.recorder.stop()
             self.recording = False
             self.notify("stop")
-            self.jobs.put((pcm, None))
+            self.jobs.put((pcm, None, False))
 
     def _timeout(self, generation: int) -> None:
         # Hand the stop to the main thread so toggle() only ever runs there.
@@ -962,7 +1002,10 @@ class App:
 
     def _worker(self) -> None:
         while True:
-            pcm, reply = self.jobs.get()
+            pcm, reply, stored = self.jobs.get()
+            if stored:
+                self._file_note(pcm, reply)
+                continue
             outcome, line = OUT_FAILED, None
             try:
                 outcome, line = self._process(pcm, want_line=bool(reply) and self.cfg.stick_preview)
@@ -979,7 +1022,28 @@ class App:
 
     def on_stick_recording(self, pcm: bytes, reply, stats: dict) -> None:
         log.info("stick: %.1f s audio, %d frames, %d lost", stats["seconds"], stats["frames"], stats["lost"])
-        self.jobs.put((pcm, reply))
+        self.jobs.put((pcm, reply, stats.get("stored", False)))
+
+    def _file_note(self, pcm: bytes, reply) -> None:
+        """A note recorded earlier: the cursor is somewhere else by now, so it goes into notes_file.
+        The stick deletes its copy only on DONE, so DONE is sent once the text is safely in the file."""
+        try:
+            if not self.cfg.stick_notes:
+                reply(CTRL_RETRY)
+                return
+            secs = len(pcm) / 2 / RATE
+            text = ""
+            if secs >= self.cfg.min_seconds and pcm_peak(pcm) >= self.cfg.silence_peak:
+                text = transcribe(pcm_to_wav(pcm), self.cfg, load_phrases(self.cfg.vocab_file))
+            if text:
+                save_note(self.cfg.notes_file, text)
+                log.info("stored note: %.1f s audio, %d chars filed", secs, len(text))
+            else:
+                log.info("stored note: %.1f s audio, nothing in it", secs)
+            reply(CTRL_DONE)
+        except Exception as e:
+            log.error("stored note not filed, the stick keeps it: %s", e)
+            reply(CTRL_ERR)
 
     def _process(self, pcm: bytes, want_line: bool = False) -> tuple[int, bytes | None]:
         """(outcome, picture of the first line or None). The text lives only inside this function."""
@@ -1102,6 +1166,10 @@ def wifi_test(cfg: Config, cycle: bool = False) -> int:
         return 0
 
 
+# find_reply(OMSQ1 00..0f, "test-pairing-key", 47100); tools/test/setup_test.c and btmic check the same bytes
+FIND_TEST_HEX = "4f4d535231fcb7dd9306f51012713b9314105d1c5e2ba6397e3123d84312861206414c1d86581a"
+
+
 def selftest() -> int:
     """Checks that need no stick, keys or network: the records sent after a take, and the day count.
     The same cases (and the same bytes) as `btmic wifi-selftest` on the Mac."""
@@ -1128,6 +1196,9 @@ def selftest() -> int:
     check(len(r3) == 3 and r3[1] == rec and r3[2] == bytes([0x43, 2, 7, 0]), "caps 3: R, L, DONE")
     check(len(reply_records(3, OUT_FAILED, 7, 4, rec, CTRL_ERR)) == 2, "no picture for a failed take")
     check(reply_records(0, OUT_KEPT, 1, 4, rec, None) == [], "caps 0 and no status: nothing is sent")
+    q = b"OMSQ1" + bytes(range(16))
+    check((find_reply(q, b"test-pairing-key", 47100) or b"").hex() == FIND_TEST_HEX, "answer to the stick's search")
+    check(find_reply(q[:-1], b"test-pairing-key", 47100) is None, "a malformed search is ignored")
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "count.json")
         clock = [datetime.datetime(2026, 11, 11, 10, 0)]

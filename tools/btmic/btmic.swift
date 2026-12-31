@@ -980,7 +980,9 @@ final class Listener: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             if let s = session { bytes += [UInt8(s & 0xFF), UInt8(s >> 8)] }
             p.writeValue(Data(bytes), for: ch, type: .withoutResponse)
         }
-        wifiLink?.send(c, session: session)
+        // Over Wi-Fi the PING also says that stored notes are filed here, never pasted (bit 0), so the
+        // stick may send them; older sticks ignore the number.
+        wifiLink?.send(c, session: c == .ping ? peerStoresNotes : session)
     }
 
     // ---- the stick over Wi-Fi ------------------------------------------------
@@ -1051,6 +1053,16 @@ func wifiPairingKey() -> Data? {
     }
     key = key.trimmingCharacters(in: .whitespaces)
     return key.utf8.count >= wifiKeyMinLength ? Data(key.utf8) : nil
+}
+
+let peerStoresNotes: UInt16 = 0x0001      // PEER_STORES in main/wifimic.c
+
+/// The answer to a stick that broadcasts "which computer knows my pairing key?" (main/setup_util.h):
+/// "OMSR1", our TCP port, HMAC(key, "D" nonce port). nil for anything else.
+func findReply(_ q: [UInt8], psk: Data, port: UInt16) -> Data? {
+    guard q.count == 21, Array(q[0..<5]) == Array("OMSQ1".utf8) else { return nil }
+    let p = Data([UInt8(port & 0xFF), UInt8(port >> 8)])
+    return Data("OMSR1".utf8) + p + wifiMac(psk, 0x44, Data(q[5...]), p)
 }
 
 private func wifiMac(_ psk: Data, _ tag: UInt8, _ x: Data, _ y: Data) -> Data {
@@ -1182,6 +1194,7 @@ final class WifiReceiver {
             let e = errno; close(fd)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(e))
         }
+        answerFinders()
         Thread.detachNewThread { [self] in
             while true {
                 var peerAddr = sockaddr_in()
@@ -1197,6 +1210,39 @@ final class WifiReceiver {
                     close(cfd); continue
                 }
                 Thread.detachNewThread { self.serve(cfd, peer: text) }
+            }
+        }
+    }
+
+    /// UDP on the same port number: lets the stick find this Mac without anybody typing an address.
+    /// Not being able to listen is no reason to stop: the address can still be typed on the stick.
+    private func answerFinders() {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard bound == 0 else { log("Wi-Fi: cannot answer the stick's search (UDP \(port)), errno \(errno)"); close(fd); return }
+        Thread.detachNewThread { [psk, port] in
+            var buf = [UInt8](repeating: 0, count: 64)
+            while true {
+                var from = sockaddr_in()
+                var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let n = withUnsafeMutablePointer(to: &from) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, &buf, buf.count, 0, $0, &len) }
+                }
+                if n < 0 { if errno == EINTR { continue }; close(fd); return }
+                guard Self.isLocalNetwork(UInt32(bigEndian: from.sin_addr.s_addr)),
+                      let answer = findReply(Array(buf[0..<n]), psk: psk, port: port) else { continue }
+                _ = answer.withUnsafeBytes { raw in
+                    withUnsafePointer(to: &from) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(fd, raw.baseAddress!, raw.count, 0, $0, len) }
+                    }
+                }
             }
         }
     }
@@ -1275,6 +1321,7 @@ final class Probe: NSObject, CBCentralManagerDelegate {
 /// `btmic wifi-selftest`: the receiver and a stand-in for the stick (same steps as main/wifimic.c)
 /// talk over loopback; no Bluetooth, no transcription, nothing is pasted.
 func wifiSelfTest() -> Never {
+    let findReplyTestHex = "4f4d535231fcb7dd9306f51012713b9314105d1c5e2ba6397e3123d84312861206414c1d86581a"
     let key = Data("selftest-pairing-key-0123".utf8)
     let wrong = Data("not-the-pairing-key-0000".utf8)
     let port: UInt16 = 47198
@@ -1396,6 +1443,11 @@ func wifiSelfTest() -> Never {
     let body = (try? String(contentsOfFile: cpath, encoding: .utf8)) ?? ""
     check(body.range(of: #"^\d{4}-\d{2}-\d{2} \d+\n$"#, options: .regularExpression) != nil, "count file holds only a date and a number")
     check(((try? FileManager.default.attributesOfItem(atPath: cpath)[.posixPermissions]) as? Int) == 0o600, "count file is 0600")
+    // the same bytes as tools/test/setup_test.c and winvoice.py --selftest
+    let q = Array("OMSQ1".utf8) + (0..<16).map { UInt8($0) }
+    let hex = findReply(q, psk: Data("test-pairing-key".utf8), port: 47100)?.map { String(format: "%02x", $0) }.joined()
+    check(hex == findReplyTestHex, "answer to the stick's search: \(hex ?? "nil")")
+    check(findReply(Array(q.dropLast()), psk: key, port: 1) == nil, "a malformed search is ignored")
     check(WifiReceiver.isLocalNetwork(0xC0A80170) && !WifiReceiver.isLocalNetwork(0x08080808), "address filter")
     if ProcessInfo.processInfo.environment["BTMIC_SELFTEST_PIC"] == "1", let p = pic {     // what the stick would draw
         for y in 0..<16 {
