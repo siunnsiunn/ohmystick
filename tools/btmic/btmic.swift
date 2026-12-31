@@ -1552,29 +1552,29 @@ func wifiSelfTest() -> Never {
     check(((try? FileManager.default.attributesOfItem(atPath: cpath)[.posixPermissions]) as? Int) == 0o600, "count file is 0600")
     // The Bluetooth link: every way it can break, played through second by second.
     do {
-        func run(_ k: inout LinkKeeper, _ t: inout Double, _ seconds: Double, _ hit: (LinkKeeper.Action, Double) -> Void) {
+        func run(_ k: inout LinkKeeper, _ t: inout Double, _ seconds: Double, _ hit: (inout LinkKeeper, LinkKeeper.Action, Double) -> Void) {
             let end = t + seconds
-            while t < end { t += 1; hit(k.tick(t), t) }
+            while t < end { t += 1; let a = k.tick(t); hit(&k, a, t) }
         }
         var k = LinkKeeper(), t = 100.0, n = 0
         check(k.tick(t) == .connect, "link: connects at once")
-        k.started(t); run(&k, &t, 7200) { a, _ in if a != .none { n += 1 } }
+        k.started(t); run(&k, &t, 7200) { _, a, _ in if a != .none { n += 1 } }
         check(n == 0 && k.state == .connecting, "link: out of range for two hours: the request stays open")
         k.connected(t); k.subscribed(t); k.lost(t)
         check(k.tick(t) == .connect, "link: stick switched off and on: asked for again at once")
         k.started(t); k.connected(t); k.refused(t); n = 0
-        run(&k, &t, 4) { a, _ in if a == .subscribe { n += 1 } }
+        run(&k, &t, 4) { _, a, _ in if a == .subscribe { n += 1 } }
         check(n == 1, "link: a refused subscription is asked for again")
         k.subscribed(t); check(k.state == .ready, "link: and then it is ready")
         check(k.woke(t) == .drop, "link: after sleep the old link is dropped")
-        k.lost(t); n = 0; run(&k, &t, 3) { a, _ in if a == .connect { n += 1 } }
+        k.lost(t); n = 0; run(&k, &t, 3) { _, a, _ in if a == .connect { n += 1 } }
         check(n >= 1, "link: and a new one asked for within 3 s")
         k.started(t); k.connected(t); k.subscribed(t); _ = k.woke(t); var forgot = false
-        run(&k, &t, 8) { a, _ in if a == .forget { forgot = true } }
+        run(&k, &t, 8) { _, a, _ in if a == .forget { forgot = true } }
         check(forgot && k.state == .idle, "link: no word about the old link: forgotten after 5 s")
         var starts: [Double] = []                                     // a stick that connects but never works
         k = LinkKeeper(); t = 0
-        run(&k, &t, 600) { a, now in if a == .connect { starts.append(now); k.started(now); k.connected(now) } else if a == .drop { k.lost(now) } }
+        run(&k, &t, 600) { k, a, now in if a == .connect { starts.append(now); k.started(now); k.connected(now) } else if a == .drop { k.lost(now) } }
         let gaps = zip(starts.dropFirst(), starts).map { $0 - $1 }
         check(starts.count >= 6 && gaps.max() ?? 99 <= 80 && gaps.last ?? 0 > gaps.first ?? 0, "link: a hanging link is started over, less and less often (\(starts.count) times in 10 min)")
     }
