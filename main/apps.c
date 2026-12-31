@@ -1,14 +1,14 @@
 // Part of the launcher firmware; shared declarations are in vox_internal.h.
 #include "vox_internal.h"
+#include "talk.h"
 
 // =========================================================================
 // Launcher apps. To add one: write its callbacks (here or in its own file),
-// define an app_t, and add it to k_apps below. See launcher.h.
+// define an app_t, and add it to k_main or k_tools below. See launcher.h.
 // =========================================================================
 vox_config_wire_t g_press_cfg;          // config snapshot taken when BtnA went down
 
 static void icon_mic(int x, int y, uint16_t fg, uint16_t bg)       { (void)bg; lcd_icon_mic(x, y, fg); }
-static void icon_note(int x, int y, uint16_t fg, uint16_t bg)      { lcd_icon_record(x, y, fg, bg); }
 static void icon_slide(int x, int y, uint16_t fg, uint16_t bg)     { (void)bg; lcd_icon_slide(x, y, fg); }
 static void icon_whisper(int x, int y, uint16_t fg, uint16_t bg)   // speech bubble with three dots
 {
@@ -20,6 +20,22 @@ static void icon_whisper(int x, int y, uint16_t fg, uint16_t bg)   // speech bub
     lcd_draw_thick_line(x + 6, y + 21, x + 6, y + 27, 2, fg);
     lcd_draw_thick_line(x + 6, y + 27, x + 13, y + 21, 2, fg);
     for (int k = 0; k < 3; k++) lcd_fill_rect(x + 7 + k * 5, y + 10, x + 10 + k * 5, y + 14, fg);
+}
+
+static void icon_tools(int x, int y, uint16_t fg, uint16_t bg)     // four squares, one of them hollow
+{
+    for (int k = 0; k < 4; k++) {
+        int px = x + 2 + (k & 1) * 13, py = y + 2 + (k >> 1) * 13;
+        lcd_fill_rect(px, py, px + 11, py + 11, fg);
+        if (k == 3) lcd_fill_rect(px + 3, py + 3, px + 8, py + 8, bg);
+    }
+}
+static void icon_back(int x, int y, uint16_t fg, uint16_t bg)      // arrow to the left
+{
+    (void)bg;
+    lcd_draw_thick_line(x + 5, y + 14, x + 25, y + 14, 3, fg);
+    lcd_draw_thick_line(x + 4, y + 14, x + 13, y + 5, 3, fg);
+    lcd_draw_thick_line(x + 4, y + 14, x + 13, y + 23, 3, fg);
 }
 
 // Taps or holds of the front button become a key chord; BLE apps try the radio
@@ -34,75 +50,78 @@ static void send_keys(bool ble_first, bool slide, bool is_long)
     if (!via_ble) hid_send_tap(modifier, keycode);
 }
 
+// ---- what the screens show (view.c decides, screens.c draws) ----------------------------------
+static bool s_note_wifi = false;        // the voice-note screen delivers over Wi-Fi
+
+static void gather(view_in_t *in)
+{
+    static const uint8_t *bits;
+    int w, h;
+    memset(in, 0, sizeof(*in));
+    in->bt = (int)btmic_ui_state();
+    in->wf = (int)wifimic_ui_state();
+    in->over_wifi = s_note_wifi;
+    btmic_result(&in->btres);
+    wifimic_result(&in->wfres);
+    wifimic_info(&in->wfinfo);
+    in->pending = btmic_pending();
+    in->slots = inbox_slots();
+    in->room = inbox_room();
+    in->flat = vox_flat_muted();
+    in->ble = ble_presenter_state();
+    in->ble_up = ble_presenter_connected();
+    in->ble_name = ble_presenter_name();
+    in->pair = vox_pair_status(&w);
+    if (in->pair == 2 && in->ble < 6 && vox_ble_bonded()) in->pair = 0;     // Bluetooth has not read its pairings yet
+    in->picture = wifimic_line(&bits, &w, &h);
+    in->codec_ready = g_codec_ready;
+    in->usb_muted = g_uac_muted;
+}
+
+// A changing view wakes the screen.
+static int view_key(void (*make)(const view_in_t *, view_t *))
+{
+    view_in_t in;
+    view_t v;
+    gather(&in);
+    make(&in, &v);
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < sizeof(v); i++) h = (h ^ ((const uint8_t *)&v)[i]) * 16777619u;
+    return (int)(h & 0x7FFFFFFF);
+}
+
 // ---- USB MIC: microphone + keys over the cable --------------------------------
 static uint32_t usb_mic_tick(bool first)
 {
-    static bool last_active = false, last_codec_ready = false, last_muted = false;
-    static uint32_t last_bucket = UINT32_MAX;
-    if (first) {
-        last_bucket = UINT32_MAX;                // force a mic-screen redraw
-        if (!g_vad_display_enabled) lcd_status(g_codec_ready ? COL_GREEN : COL_RED);
-    }
+    view_in_t in;
+    view_t v;
     if (!g_vad_display_enabled) return VAD_FRAME_MS;
-
-    uint32_t level = g_vad_level;
-    uint32_t capped = level > VAD_FULL_LEVEL ? VAD_FULL_LEVEL : level;
-    bool active = g_vad_active;
-    bool codec_ready = g_codec_ready;
-    bool muted = effective_mic_muted();
-    if (muted || !codec_ready) {
-        capped = 0;
-        active = false;
-    }
-    uint32_t bucket = capped / 240U;
-    if (active != last_active || codec_ready != last_codec_ready ||
-        muted != last_muted || bucket != last_bucket) {
-        xSemaphoreTake(g_pres_lcd_mu, portMAX_DELAY);
-        lcd_draw_mic_status(capped, active, codec_ready, muted);
-        xSemaphoreGive(g_pres_lcd_mu);
-        last_active = active;
-        last_codec_ready = codec_ready;
-        last_muted = muted;
-        last_bucket = bucket;
-    }
+    gather(&in);
+    view_usb(&in, &v);
+    if (g_vad_level > g_mic_level) g_mic_level = g_vad_level;
+    screen_show(&v, first);
     return VAD_FRAME_MS;
 }
-static void usb_mic_front_down(void) { if (!g_vad_display_enabled) lcd_status(COL_MAGENTA); }
-static void usb_mic_front_up(uint32_t held, bool is_long)
-{
-    (void)held;
-    send_keys(false, false, is_long);
-    if (!g_vad_display_enabled) lcd_status(g_codec_ready ? COL_GREEN : COL_RED);
-}
+static void usb_mic_front_up(uint32_t held, bool is_long) { (void)held; send_keys(false, false, is_long); }
 
 // ---- SLIDE: BLE keyboard screen -------------------------------------
-static uint32_t ble_screen_tick(bool first)
+static uint32_t slide_tick(bool first)
 {
-    static bool last_up = false, force = true;
-    static int last_st = -1;
-    if (first) force = true;
     // Pairing in progress: leave the passkey up until encryption succeeds (state
     // 61), fails (98) or 60 s pass.
     if (g_passkey_hold_until != 0) {
         int s = ble_presenter_state();
-        bool expired = (int32_t)(xTaskGetTickCount() - g_passkey_hold_until) >= 0;
-        if (s == 61 || s == 98 || expired) {
-            g_passkey_hold_until = 0;
-            lcd_clear_locked();
-            force = true;
-        } else {
-            return VAD_FRAME_MS;
-        }
+        if (s != 61 && s != 98 && (int32_t)(xTaskGetTickCount() - g_passkey_hold_until) < 0) return VAD_FRAME_MS;
+        g_passkey_hold_until = 0;
+        first = true;
     }
-    bool up = ble_presenter_connected();
-    int st = ble_presenter_state();
-    if (force || up != last_up || st != last_st) {
-        force = false; last_up = up; last_st = st;
-        lcd_draw_presenter();
-    }
+    view_in_t in;
+    view_t v;
+    gather(&in);
+    view_slide(&in, &v);
+    screen_show(&v, first);
     return VAD_FRAME_MS;
 }
-static uint32_t slide_tick(bool first)   { return ble_screen_tick(first); }
 static void slide_front_up(uint32_t held, bool is_long)   { (void)held; send_keys(true, true, is_long); }
 static void slide_side_down(void)                         // side button = previous slide
 {
@@ -123,73 +142,81 @@ static void flat_warn(bool recording)
     if (!warned && (int32_t)(now - since) >= (int32_t)pdMS_TO_TICKS(500)) { warned = true; beep_play(1); }
 }
 
-// ---- WHISPER / NOTE: hold the front button and talk ------------------------------
-static uint32_t voice_tick(bool first, bool note)
+// ---- the three voice screens: one way to talk (talk.h) ------------------------------
+static talk_t s_talk;
+
+static bool voice_recording(void) { return btmic_recording() || wifimic_recording(); }
+static void voice_stop(void)      { btmic_stop(); wifimic_stop(); }
+
+static void voice_front_down(bool (*begin)(void))
 {
-    static int last_key = -1;
+    talk_do_t d = talk_down(&s_talk, voice_recording());
+    if (d == TALK_STOP) voice_stop();
+    else if (d == TALK_START) begin();
+}
+static void voice_front_up(uint32_t held, bool is_long)
+{
+    (void)is_long;
+    if (talk_up(&s_talk, held, voice_recording()) == TALK_STOP) voice_stop();
+}
+static void voice_side_down(void) { if (!voice_recording()) enter_app(NULL); }
+
+static uint32_t voice_show(void (*make)(const view_in_t *, view_t *), bool first)
+{
+    view_in_t in;
+    view_t v;
+    gather(&in);
+    make(&in, &v);
+    screen_show(&v, first);
+    return v.meter ? 80 : 100;
+}
+
+// ---- dictation over Bluetooth, and voice notes ----------------------------------------
+static uint32_t whisper_tick(bool first)
+{
     static int last_ui = -1, last_seq = -1;
     int ui = (int)btmic_ui_state();
     btmic_result_t res;
     btmic_result(&res);
-    int key = ui * 100 + btmic_pending() + (note ? 10000 : 0) + (res.seq & 0x7F) * 100000 + (vox_flat_muted() ? 100000000 : 0);
     if (first) { last_ui = ui; last_seq = res.seq; }    // nothing to announce for what was already there
-    if (!note && res.live && (ui != last_ui || res.seq != last_seq)) {
+    if (res.live && (ui != last_ui || res.seq != last_seq)) {
         if (ui == BTMIC_UI_KEPT) beep_ok();
         else if (ui == BTMIC_UI_ERR) beep_fail();
     }
-    if (!note && ui == BTMIC_UI_UNSURE && last_ui != BTMIC_UI_UNSURE) beep_fail();
-    if (!note) flat_warn(ui == BTMIC_UI_REC);
+    if (ui == BTMIC_UI_UNSURE && last_ui != BTMIC_UI_UNSURE) beep_fail();
+    flat_warn(ui == BTMIC_UI_REC);
     last_ui = ui; last_seq = res.seq;
-    if (first || key != last_key) {
-        last_key = key;
-        lcd_draw_btrec(ui, note);
-    }
-    return 50;
+    return voice_show(view_live, first);
 }
-static uint32_t whisper_tick(bool first) { return voice_tick(first, false); }
-static uint32_t note_tick(bool first)    { return voice_tick(first, true); }
-static int  voice_activity(void)
-{
-    btmic_result_t res;
-    btmic_result(&res);
-    return (int)btmic_ui_state() * 100 + btmic_pending() + (res.seq & 0x7F) * 100000 + (vox_flat_muted() ? 100000000 : 0);
-}
-static void whisper_front_down(void)                    // live: needs the Mac listening; not while lying flat
-{
-    if (vox_flat_muted()) { beep_play(2); return; }
-    btmic_start(false);
-}
-static void note_front_down(void)        { btmic_start(true); }    // stored on the stick
-static void voice_front_up(uint32_t held, bool is_long) { (void)held; (void)is_long; btmic_stop(); }
-static void voice_side_down(void)        { if (!btmic_recording()) enter_app(NULL); }
+static uint32_t note_tick(bool first)    { return voice_show(view_note, first); }
+static int  whisper_activity(void)       { return view_key(view_live); }
+static int  note_activity(void)          { return view_key(view_note); }
 
+static bool live_begin(void)                            // dictation: not while lying flat; without a Mac it becomes a note
+{
+    if (vox_flat_muted()) { beep_play(2); return false; }
+    return btmic_start(false);
+}
+static bool note_begin(void)             { return btmic_start(true); }     // stored on the stick
+static void whisper_front_down(void)     { voice_front_down(live_begin); }
+static void note_front_down(void)        { voice_front_down(note_begin); }
 
-// ---- WIFI: WHISPER over Wi-Fi on the local network (wifimic.c) -----------------------------
-static void icon_wifi(int x, int y, uint16_t fg, uint16_t bg)       // three arcs over a dot
+// Notes go out over the link this stick was set up with: the paired computer if there is one,
+// otherwise Wi-Fi if that has been set up, otherwise Bluetooth waits to be paired.
+static void note_enter(void)
 {
-    (void)bg;
-    for (int k = 0; k < 3; k++) {
-        int r = 6 + k * 6, cx = x + 14, cy = y + 24;
-        lcd_draw_thick_line(cx - r, cy - r, cx, cy - r - r / 2, 2, fg);
-        lcd_draw_thick_line(cx, cy - r - r / 2, cx + r, cy - r, 2, fg);
-    }
-    lcd_fill_rect(x + 12, y + 22, x + 17, y + 27, fg);
+    s_note_wifi = !vox_ble_bonded() && wifimic_configured();
+    if (s_note_wifi) wifimic_enter(); else ble_presenter_start_async();
 }
-// What the screen shows changes with the state, a new result, the picture and the "earlier take failed" note.
-static int wifi_key(int ui, const wifimic_result_t *r, bool line)
-{
-    return ui + 100 * (r->seq & 0xFF) + 100000 * (line ? 1 : 0) + 200000 * (r->prev_fail ? 1 : 0) + 400000 * (vox_flat_muted() ? 1 : 0);
-}
+
+// ---- dictation over Wi-Fi on the local network (wifimic.c) -----------------------------
 static uint32_t wifi_tick(bool first)
 {
-    static int last_key = -1, last_ui = -1, last_seq = -1;
+    static int last_ui = -1, last_seq = -1;
     static bool last_prev_fail = false;
     int ui = (int)wifimic_ui_state();
     wifimic_result_t res;
     wifimic_result(&res);
-    const uint8_t *bits;
-    int lw, lh;
-    int key = wifi_key(ui, &res, wifimic_line(&bits, &lw, &lh));
     if (first) { last_ui = ui; last_seq = res.seq; last_prev_fail = res.prev_fail; }   // do not announce what was already there
     if (ui != last_ui || res.seq != last_seq) {
         if (ui == WIFIMIC_UI_KEPT) beep_ok();
@@ -198,77 +225,103 @@ static uint32_t wifi_tick(bool first)
     }
     last_ui = ui; last_seq = res.seq; last_prev_fail = res.prev_fail;
     flat_warn(ui == WIFIMIC_UI_REC);
-    if (first || key != last_key) {
-        last_key = key;
-        lcd_draw_wifimic(ui);
-    }
-    return 100;
+    return voice_show(view_wifi, first);
 }
-static int  wifi_activity(void)
+static int  wifi_activity(void)          { return view_key(view_wifi); }
+static bool wifi_begin(void)
 {
-    wifimic_result_t res;
-    wifimic_result(&res);
-    const uint8_t *bits;
-    int lw, lh;
-    return wifi_key((int)wifimic_ui_state(), &res, wifimic_line(&bits, &lw, &lh));
-}
-static void wifi_leave(void)             { wifimic_wipe_line(); }
-static void wifi_enter(void)             { wifimic_enter(); }
-// One tap starts, the next tap stops and sends (like Ctrl+F12 with the USB microphone).
-static bool s_wifi_tap_stopped = false;       // this press ended a recording; it is not a long press
-static void wifi_front_down(void)
-{
-    s_wifi_tap_stopped = false;
-    if (wifimic_recording()) { wifimic_stop(); s_wifi_tap_stopped = true; }
-    else wifimic_start();
-}
-static void wifi_front_up(uint32_t held, bool is_long)
-{
-    (void)is_long;
-    if (s_wifi_tap_stopped || wifimic_recording()) return;
     wifimic_ui_t ui = wifimic_ui_state();
-    // No link (or a fresh stick): holding the front button for 3 s opens the setup hotspot.
-    if (held >= 3000 && ui != WIFIMIC_UI_READY && ui != WIFIMIC_UI_BUSY && ui != WIFIMIC_UI_SETUP)
-        wifimic_request_setup();
+    if (ui == WIFIMIC_UI_SETUP || ui == WIFIMIC_UI_SAVED) return false;
+    if (vox_flat_muted()) { beep_play(2); return false; }
+    return wifimic_start() || btmic_start(true);         // no computer right now: keep it as a note
 }
-static void wifi_side_down(void)         { if (!wifimic_recording()) enter_app(NULL); }
+static void wifi_front_down(void)        { voice_front_down(wifi_begin); }
+extern const app_t app_setup;
+static void wifi_side_down(void)
+{
+    view_in_t in;
+    if (voice_recording()) return;
+    gather(&in);
+    enter_app(view_wifi_needs_setup(&in) ? &app_setup : NULL);      // wrong settings: straight to where they are changed
+}
 
-static const app_t app_usb_mic = {
-    .name = "USB MIC", .name_zh = "USB麥克風", .desc_zh = "當電腦的麥克風", .color = COL_CYAN, .icon = icon_mic,
-    .flags = APP_NO_SLEEP | APP_USB_MIC | APP_HOLD_EXITS,
-    .tick = usb_mic_tick, .front_down = usb_mic_front_down, .front_up = usb_mic_front_up,
-};
-static const app_t app_whisper = {
-    .name = "WHISPER", .name_zh = "即時聽寫", .desc_zh = "邊說邊貼上", .color = COL_MAGENTA, .icon = icon_whisper,
-    .flags = APP_BLE,
-    .tick = whisper_tick, .activity_key = voice_activity,
-    .front_down = whisper_front_down, .front_up = voice_front_up, .side_down = voice_side_down,
-};
+// ---- Wi-Fi settings: asks first, because the stick restarts ---------------------------------
+static uint32_t setup_tick(bool first)
+{
+    view_in_t in;
+    view_t v;
+    if (first) wifimic_configured();                     // reads the saved network name
+    gather(&in);
+    view_setup(&in, &v);
+    screen_show(&v, first);
+    return 200;
+}
+static void setup_front_up(uint32_t held, bool is_long) { (void)held; (void)is_long; wifimic_request_setup(); }
+
+// ---- the tables ---------------------------------------------------------------------
 static const app_t app_note = {
-    .name = "NOTE", .name_zh = "語音筆記", .desc_zh = "沒電腦也能錄", .color = COL_YELLOW, .icon = icon_note,
-    .flags = APP_BLE | APP_SYNC | APP_MAINT,
-    .tick = note_tick, .activity_key = voice_activity,
+    .name = "NOTE", .name_zh = "語音筆記", .desc_zh = "沒有電腦也能錄", .icon = lcd_icon_record,
+    .flags = APP_SYNC | APP_MAINT,
+    .enter = note_enter, .tick = note_tick, .activity_key = note_activity,
     .front_down = note_front_down, .front_up = voice_front_up, .side_down = voice_side_down,
 };
+static const app_t app_whisper = {
+    .name = "WHISPER", .name_zh = "藍牙聽寫", .desc_zh = "說完貼到 Mac 游標處", .icon = icon_whisper,
+    .flags = APP_BLE | APP_SYNC,
+    .tick = whisper_tick, .activity_key = whisper_activity,
+    .front_down = whisper_front_down, .front_up = voice_front_up, .side_down = voice_side_down,
+};
+static const app_t app_wifi = {
+    .name = "WIFI", .name_zh = "Wi-Fi聽寫", .desc_zh = "說完貼到電腦游標處", .icon = lcd_icon_wifi,
+    .flags = APP_NO_SLEEP | APP_SYNC,
+    .enter = wifimic_enter, .leave = wifimic_wipe_line, .tick = wifi_tick, .activity_key = wifi_activity,
+    .front_down = wifi_front_down, .front_up = voice_front_up, .side_down = wifi_side_down,
+};
+static const app_t app_diag = {
+    .name = "DIAG", .name_zh = "狀態", .desc_zh = "連線 電量 配對", .icon = icon_diag,
+    .flags = APP_BLE | APP_SYNC,                           // BLE up so the link and the pairing mean something
+    .tick = diag_tick, .front_down = diag_front_down, .front_up = diag_front_up,
+};
+static const app_t app_tools = {
+    .name = "TOOLS", .name_zh = "工具", .desc_zh = "麥克風 翻頁 沙漏 設定", .icon = icon_tools, .flags = APP_FOLDER,
+};
+const app_t app_setup = {
+    .name = "SETUP", .name_zh = "Wi-Fi設定", .desc_zh = "用手機掃碼設定", .icon = lcd_icon_wifi,
+    .flags = APP_MAINT, .tick = setup_tick, .front_up = setup_front_up,
+};
+static const app_t app_usb_mic = {
+    .name = "USB MIC", .name_zh = "USB麥克風", .desc_zh = "當電腦的麥克風", .icon = icon_mic,
+    .flags = APP_NO_SLEEP | APP_USB_MIC | APP_HOLD_EXITS,
+    .tick = usb_mic_tick, .front_up = usb_mic_front_up,
+};
 const app_t app_slide = {
-    .name = "SLIDE", .name_zh = "簡報翻頁", .desc_zh = "藍牙翻頁筆", .color = COL_ORANGE, .icon = icon_slide,
+    .name = "SLIDE", .name_zh = "簡報翻頁", .desc_zh = "藍牙翻頁筆", .icon = icon_slide,
     .flags = APP_NO_SLEEP | APP_BLE | APP_HOLD_EXITS,
     .tick = slide_tick, .front_up = slide_front_up, .side_down = slide_side_down,
 };
-
-static const app_t app_diag = {
-    .name = "DIAG", .name_zh = "狀態", .desc_zh = "診斷與配對", .color = COL_RED, .icon = icon_diag,
-    .flags = APP_BLE,                                      // BLE up so LINK and UPLOAD mean something
-    .tick = diag_tick, .front_down = diag_front_down, .front_up = diag_front_up,
+static const app_t app_back = {
+    .name = "BACK", .name_zh = "返回", .desc_zh = "回到主選單", .icon = icon_back, .flags = APP_FOLDER,
 };
 
-static const app_t app_wifi = {
-    .name = "WIFI", .name_zh = "Wi-Fi聽寫", .desc_zh = "經Wi-Fi貼到電腦", .color = COL_GREEN, .icon = icon_wifi,
-    .flags = APP_NO_SLEEP,
-    .enter = wifi_enter, .leave = wifi_leave, .tick = wifi_tick, .activity_key = wifi_activity,
-    .front_down = wifi_front_down, .front_up = wifi_front_up, .side_down = wifi_side_down,
-};
+static const app_t *const k_main[]  = { &app_note, &app_whisper, &app_wifi, &app_diag, &app_tools };
+static const app_t *const k_tools[] = { &app_setup, &app_usb_mic, &app_slide, &app_timer, &app_back };
+#define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+const app_t *launcher_app(int i)  { return g_menu_tools ? k_tools[i] : k_main[i]; }
+int          launcher_count(void) { return g_menu_tools ? COUNT(k_tools) : COUNT(k_main); }
 
-static const app_t *const k_apps[] = { &app_usb_mic, &app_whisper, &app_wifi, &app_note, &app_slide, &app_timer, &app_diag };
-const app_t *launcher_app(int i)  { return k_apps[i]; }
-int          launcher_count(void) { return (int)(sizeof(k_apps) / sizeof(k_apps[0])); }
+void launcher_open(int i)
+{
+    if (i < 0 || i >= launcher_count()) i = 0;
+    const app_t *a = launcher_app(i);
+    if (!(a->flags & APP_FOLDER)) { enter_app(a); return; }
+    bool tools = !g_menu_tools;
+    g_menu_sel = tools ? 0 : COUNT(k_main) - 1;          // back on the entry that led here
+    g_menu_tools = tools;
+}
+
+const app_t *launcher_home(void)
+{
+    if (!wifimic_open_at_boot()) return &app_note;       // ready to record, whatever is connected
+    for (int i = 0; i < COUNT(k_main); i++) if (k_main[i] == &app_wifi) g_menu_sel = i;
+    return &app_wifi;
+}

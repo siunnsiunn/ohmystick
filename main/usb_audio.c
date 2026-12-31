@@ -1,5 +1,6 @@
 // Part of the launcher firmware; shared declarations are in vox_internal.h.
 #include "vox_internal.h"
+#include <stdlib.h>
 
 // =========================================================================
 // USB UAC callbacks — host pulls bytes from us via input_cb
@@ -89,8 +90,11 @@ static esp_err_t uac_input_cb(uint8_t *buf, size_t len, size_t *bytes_read, void
 }
 
 // Feeds btmic: same mic path and +18 dB make-up gain as the USB microphone.
+volatile uint32_t g_mic_level = 0;
+
 int btmic_pcm_read(int16_t *dst, int n)
 {
+    uint32_t top = 0;
     if (!g_codec_ready) return -1;
     esp_err_t ret = esp_codec_dev_read(g_codec_dev, dst, n * (int)sizeof(int16_t));
     if (ret != ESP_OK) return -1;
@@ -99,7 +103,9 @@ int btmic_pcm_read(int16_t *dst, int n)
         if (v >  32767) v =  32767;
         if (v < -32768) v = -32768;
         dst[i] = (int16_t)v;
+        if ((uint32_t)abs(v) > top) top = (uint32_t)abs(v);
     }
+    if (top > g_mic_level) g_mic_level = top;
     return n;
 }
 

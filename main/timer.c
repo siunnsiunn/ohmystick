@@ -8,13 +8,13 @@
 // the screen: "時間到" blinking until a button is pressed.
 // =========================================================================
 #define HG_CX        (LCD_W / 2)
-#define HG_TOP       34                 // top cap
-#define HG_NECK      102
-#define HG_BOT       170                // bottom cap
-#define HG_HALF      64                 // rows of each bulb (between the caps and the neck)
+#define HG_TOP       44                 // top cap
+#define HG_NECK      108
+#define HG_BOT       172                // bottom cap
+#define HG_HALF      60                 // rows of each bulb (between the caps and the neck)
 #define HG_WALL      3
-#define HG_SAND      COL_YELLOW
-#define HG_GLASS     COL_LIGHT_GRAY
+#define HG_SAND      COL_ACCENT
+#define HG_GLASS     COL_MUTED
 
 typedef enum { T_IDLE, T_RUN, T_PAUSE, T_DONE } tstate_t;
 static const uint16_t k_minutes[] = { 1, 3, 5, 10, 15, 30 };
@@ -78,23 +78,14 @@ static void frame_reset(void)
 
 static void draw_caps(void)
 {
-    lcd_fill_rect(HG_CX - 38, HG_TOP, HG_CX + 39, HG_TOP + HG_WALL, COL_GREEN);
-    lcd_fill_rect(HG_CX - 38, HG_BOT - HG_WALL + 1, HG_CX + 39, HG_BOT + 1, COL_GREEN);
+    lcd_fill_rect(HG_CX - 38, HG_TOP, HG_CX + 39, HG_TOP + HG_WALL, COL_INK);
+    lcd_fill_rect(HG_CX - 38, HG_BOT - HG_WALL + 1, HG_CX + 39, HG_BOT + 1, COL_INK);
 }
 
 static void draw_hints(void)
 {
-    const char *a = "", *b = "";
-    switch (s_state) {
-        case T_IDLE:  a = "前鍵開始 側鍵換時間"; break;
-        case T_RUN:   a = "前鍵暫停 側鍵取消";   break;
-        case T_PAUSE: a = "前鍵繼續 側鍵取消";   break;
-        case T_DONE:  a = "按任一鍵重新開始";     break;
-    }
-    b = "按住前鍵 回選單";
-    lcd_fill_rect(0, 206, LCD_W, 236, COL_BLACK);
-    zh_center(208, a, COL_LIGHT_GRAY, 1);
-    zh_center(222, b, COL_LIGHT_GRAY, 1);
+    static const char *const front[] = { "開始", "暫停", "繼續", "重來" }, *const side[] = { "換時間", "取消", "取消", "重來" };
+    ui_footer(front[s_state], side[s_state]);
 }
 
 static uint32_t s_flips_seen;
@@ -134,7 +125,7 @@ static uint32_t timer_tick(bool first)
     bool flowing = s_state == T_RUN;
 
     xSemaphoreTake(g_pres_lcd_mu, portMAX_DELAY);
-    if (first) draw_caps();
+    if (first) { ui_title("按住前鍵3秒回選單"); draw_caps(); }
     for (int y = HG_TOP + HG_WALL; y < HG_BOT - HG_WALL + 1; y++) {
         int st = row_state(y, n_top, n_bot, flowing);
         if (st != s_shown[y]) { draw_row(y, st); s_shown[y] = (int8_t)st; }
@@ -144,12 +135,9 @@ static uint32_t timer_tick(bool first)
     else { uint32_t s = (left + 999) / 1000; snprintf(key, sizeof(key), "%02u:%02u", (unsigned)(s / 60), (unsigned)(s % 60)); }
     if (strcmp(key, s_time_key) != 0) {
         strcpy(s_time_key, key);
-        lcd_fill_rect(0, 178, LCD_W, 206, COL_BLACK);
-        if (s_state == T_DONE) zh_center(180, "時間到", (key[4] == '1') ? COL_RED : COL_YELLOW, 2);
-        else {
-            int w = lcd_text_width(key, 3);
-            lcd_draw_text((LCD_W - w) / 2, 180, key, 3, s_state == T_PAUSE ? COL_YELLOW : COL_WHITE);
-        }
+        lcd_fill_rect(0, 180, LCD_W, 208, COL_BLACK);
+        if (s_state == T_DONE) zh_center(180, "時間到", (key[4] == '1') ? COL_OK : COL_INK, 2);
+        else zh_center(180, key, s_state == T_PAUSE ? COL_MUTED : COL_INK, 2);
     }
     if (s_dirty) { s_dirty = false; draw_hints(); }
     xSemaphoreGive(g_pres_lcd_mu);
@@ -214,7 +202,7 @@ static void timer_icon(int x, int y, uint16_t fg, uint16_t bg)     // a small ho
 }
 
 const app_t app_timer = {
-    .name = "TIMER", .name_zh = "沙漏", .desc_zh = "倒數計時", .color = COL_GREEN, .icon = timer_icon,
+    .name = "TIMER", .name_zh = "沙漏", .desc_zh = "倒數計時", .icon = timer_icon,
     .flags = APP_NO_SLEEP | APP_HOLD_EXITS,
     .enter = timer_enter, .leave = timer_leave,
     .tick = timer_tick, .front_up = timer_front_up, .side_down = timer_side_down,

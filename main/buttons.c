@@ -117,9 +117,6 @@ void check_boot_button_for_download(void)
 
 // Tap-vs-long-press disambiguator for BtnA.
 // We only emit the HID report on RELEASE, after we know which it was.
-// While the button is held the LCD shifts colour to give feedback:
-//   before long threshold: magenta (still in tap territory)
-//   after  long threshold: blue    (long-press latched)
 void hid_send_tap(uint8_t modifier, uint8_t keycode)
 {
     if (keycode == 0) return;
@@ -165,13 +162,11 @@ static void side_button_pressed(void)
 }
 
 static TickType_t g_front_press_start;
-static bool       g_front_long_latched;   // the current hold has crossed the long-press threshold
 
 static void front_button_pressed(void)
 {
     g_front_press_start = xTaskGetTickCount();
     vox_config_get(&g_press_cfg);
-    g_front_long_latched = false;
     ESP_LOGI(TAG, "btn A down");
     const app_t *cur = g_cur;
     vox_where_btn = 1;
@@ -186,23 +181,12 @@ static void front_button_released(void)
     const app_t *cur = g_cur;
     vox_where_btn = 2;
     if (!cur) {
-        enter_app(launcher_app(g_menu_sel));                 // any press length opens the highlighted app
+        launcher_open(g_menu_sel);                           // any press length opens the highlighted entry
     } else if ((cur->flags & APP_HOLD_EXITS) && held_ms >= MODE_TOGGLE_MS) {
         enter_app(NULL);                                     // back to the menu
     } else if (cur->front_up) {
         cur->front_up(held_ms, is_long);
     }
-}
-
-// While still held, switch the screen colour once the long-press threshold is crossed,
-// so the user sees that releasing now counts as a long press.
-static void front_button_held(void)
-{
-    if (g_front_long_latched) return;
-    if (pdTICKS_TO_MS(xTaskGetTickCount() - g_front_press_start) < g_press_cfg.long_press_ms) return;
-    g_front_long_latched = true;
-    const app_t *cur = g_cur;
-    if (cur && (cur->flags & APP_USB_MIC) && !g_vad_display_enabled) lcd_status(COL_BLUE);
 }
 
 void button_task(void *arg)
@@ -219,8 +203,6 @@ void button_task(void *arg)
         if (debounce(&front, front_level)) {
             if (!front.committed) front_button_pressed(); else front_button_released();
         }
-        if (!front.committed) front_button_held();
-
         vTaskDelay(pdMS_TO_TICKS(BTN_POLL_MS));
     }
 }

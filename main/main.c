@@ -20,10 +20,9 @@ volatile bool            g_vad_display_enabled = false;
 // and g_codec_ready (codec init failure).
 volatile bool            g_imu_mute  = false;
 
-// Presenter mode: button sends slide keys and the mic is forced silent.
-// The device boots into the launcher menu. The side button (KEY2) moves the
-// highlight and the front button (BtnA) opens the app; apps decide what the
-// buttons do from then on (see launcher.h).
+// The device starts in the app launcher_home() picks, ready to record. The side button (KEY2)
+// leads to the menu and moves the highlight there, the front button (BtnA) opens the app; apps
+// decide what the buttons do from then on (see launcher.h).
 
 // Task monitor: each task bumps its counter every loop and records, in `where`,
 // which call it is inside (0 = idle). A stall restarts the stick and the next
@@ -45,6 +44,7 @@ TaskHandle_t g_disp_task = NULL;          // the display task, for the markers i
 const app_t *volatile g_cur = NULL;    // NULL = the menu
 volatile TickType_t g_last_activity = 0;   // buttons / UI changes; drives screen sleep
 volatile int        g_menu_sel = 0;
+volatile bool       g_menu_tools = false;
 
 void enter_app(const app_t *a)
 {
@@ -53,7 +53,7 @@ void enter_app(const app_t *a)
     g_cur = a;
     g_last_activity = xTaskGetTickCount();
     uint32_t f = a ? a->flags : 0;
-    btmic_set_mode((f & APP_SYNC) != 0, a == NULL || (f & APP_MAINT) != 0);
+    btmic_set_mode(a == NULL || (f & APP_SYNC) != 0, a == NULL || (f & APP_MAINT) != 0);
     ESP_LOGW(TAG, "app -> %s", a ? a->name : "MENU");
     if (a) {
         if (f & APP_BLE) ble_presenter_start_async();   // radio on only after an explicit choice
@@ -78,7 +78,7 @@ void app_main(void)
     // so esptool can talk to the chip on /dev/cu.usbmodem*.
     check_boot_button_for_download();
 
-    ESP_LOGI(TAG, "voxstick boot — fw v0.1.6");
+    ESP_LOGI(TAG, "ohmystick boot, firmware " VOX_VERSION);
 
     esp_err_t nvs_ret = nvs_flash_init();
     if (nvs_ret == ESP_ERR_NVS_NO_FREE_PAGES ||
@@ -105,13 +105,13 @@ void app_main(void)
     // we try to talk to the panel.
     esp_err_t lcd_ret = lcd_init();
     if (lcd_ret == ESP_OK) {
-        lcd_status(COL_WHITE);
+        lcd_boot(1);
     } else {
         ESP_LOGE(TAG, "lcd_init failed: %s", esp_err_to_name(lcd_ret));
     }
 
     ESP_ERROR_CHECK(i2s_rx_init());
-    lcd_status(COL_YELLOW);
+    lcd_boot(2);
     ESP_LOGI(TAG, "i2s%d rx up (MCLK=%d BCLK=%d WS=%d DIN=%d right-slot mclk=%dx)",
              I2S_PORT, I2S_MCLK_PIN, I2S_BCLK_PIN, I2S_WS_PIN, I2S_DIN_PIN,
              AUDIO_MCLK_DIV);
@@ -120,10 +120,9 @@ void app_main(void)
         // Don't panic-loop: keep going so USB UAC + HID still come up and
         // we can use the rest of the device while we debug the codec.
         // Mic stream will deliver silence in this state.
-        lcd_status(COL_RED);
         ESP_LOGW(TAG, "codec_init failed — continuing without mic audio");
     } else {
-        lcd_status(COL_ORANGE);
+        lcd_boot(3);
         ESP_LOGI(TAG, "es8311 ready @ %d Hz / %d ch / %d bit",
                  AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, AUDIO_BITS);
     }
@@ -134,10 +133,10 @@ void app_main(void)
     // visible on /dev/cu.usbmodem*. No mic + no HID until we flash a
     // production build, but we get to see why the codec is failing.
     ESP_LOGW(TAG, "DEBUG build: UAC + HID skipped, USB-Serial/JTAG kept alive");
-    lcd_status(COL_MAGENTA);
+    lcd_boot(4);
 #else
     ESP_ERROR_CHECK(uac_init());
-    lcd_status(COL_CYAN);
+    lcd_boot(4);
     ESP_LOGI(TAG, "uac+hid composite advertised as 'StickS3-Mic'");
 #endif
 
@@ -164,7 +163,7 @@ void app_main(void)
         vox_crumb = 0;
     }
     btmic_init(btmic_pcm_read);
-    btmic_set_mode(false, true);                  // the menu is up: housekeeping allowed
+    btmic_set_mode(false, true);                  // nothing is recording yet: housekeeping allowed
     g_last_activity = xTaskGetTickCount();
     xTaskCreate(button_task, "btn", 4096, NULL, 5, NULL);
     xTaskCreate(monitor_task, "mon", 3072, NULL, 7, NULL);
@@ -180,7 +179,9 @@ void app_main(void)
     }
 
 #if !VOX_DEBUG_NO_UAC
-    lcd_draw_mic_status(0, false, g_codec_ready, effective_mic_muted());
+    // After a crash the menu comes up instead of an app, so an app that crashes cannot trap the stick.
+    const app_t *home = g_fault_reason ? NULL : launcher_home();
+    if (home) enter_app(home);
     xTaskCreate(vad_lcd_task, "vad_lcd", 3072, NULL, 6, NULL);   // above btmic/btn so uploads cannot starve the screen
 #endif
 

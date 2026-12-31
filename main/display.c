@@ -43,7 +43,7 @@ void vad_lcd_task(void *arg)
 
     while (1) {
         const app_t *a = g_cur;
-        int sel = g_menu_sel;
+        int sel = g_menu_sel + (g_menu_tools ? 100 : 0);
         g_hb_disp++;
         // A pairing code stays up until pairing ends. Only the presenter screen
         // clears it itself; anywhere else it would hide the status bar and block
@@ -65,7 +65,7 @@ void vad_lcd_task(void *arg)
                 int prev = (last == a) ? last_sel : -1;      // same screen: repaint only what changed
                 last = a;
                 last_sel = sel;
-                lcd_draw_menu(sel, prev);
+                lcd_draw_menu(sel % 100, prev);
             }
             vox_where_disp = 0;
             vTaskDelay(pdMS_TO_TICKS(VAD_FRAME_MS));

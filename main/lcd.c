@@ -2,19 +2,8 @@
 #include "vox_internal.h"
 
 // =========================================================================
-// LCD — ST7789P3 over SPI3, used as a low-power status indicator.
-//
-// Boot draws a tiny colour badge; runtime draws a small mic icon and audio
-// meter on a black background. This is enough to tell the stick is alive
-// without running the StickS3 LCD at full-brightness flood-fill all day.
-//
-// Stage palette (also returned by lcd_status() for grep-ability):
-//   white   = boot reached app_main
-//   yellow  = I2S RX up
-//   orange  = ES8311 codec configured
-//   cyan    = UAC + HID composite running, advertising as voxstick
-//   green   = mic streaming + buttons live (ready)
-//   red     = something panicked
+// LCD — ST7789P3 over SPI3. Boot shows the name and a short bar; every later screen is black with
+// few lit pixels and a dim backlight, to spare the battery.
 // =========================================================================
 esp_lcd_panel_handle_t g_lcd = NULL;
 // Static line buffer is enough for a single full-width row — colors fit in a
@@ -232,13 +221,21 @@ void lcd_clear(uint16_t rgb565)
     g_bar_dirty = true;
 }
 
-// Low-power boot/status marker: black screen plus a tiny colour badge.
-void lcd_status(uint16_t rgb565)
+// Start-up: the name, and a bar that grows with every part that came up (1 screen, 2 I2S, 3 microphone, 4 USB).
+void lcd_boot(int step)
+{
+    if (!g_lcd) return;
+    if (step <= 1) { lcd_clear(COL_BLACK); zh_center(100, "ohmystick", COL_INK, 2); lcd_fill_rect(37, 140, 98, 143, COL_LINE); }
+    lcd_fill_rect(37, 140, 37 + 61 * (step > 4 ? 4 : step) / 4, 143, COL_ACCENT);
+}
+
+// A full-screen message that stays when the firmware stops running.
+void lcd_notice(const char *word, const char *l1, const char *l2)
 {
     if (!g_lcd) return;
     lcd_clear(COL_BLACK);
-    lcd_fill_rect((LCD_W - 38) / 2, LCD_H - 20,
-                  (LCD_W + 38) / 2, LCD_H - 12, rgb565);
+    ui_word(word, COL_ACCENT);
+    ui_lines(l1, l2, false);
 }
 
 void lcd_draw_thick_line(int x0, int y0, int x1, int y1,
@@ -262,67 +259,8 @@ void lcd_draw_thick_line(int x0, int y0, int x1, int y1,
     }
 }
 
-void lcd_draw_mic_status(uint32_t level, bool active,
-                                bool codec_ready, bool muted)
-{
-    if (!g_lcd) return;
-
-    if (level > VAD_FULL_LEVEL) {
-        level = VAD_FULL_LEVEL;
-    }
-
-    const int cx = LCD_W / 2;
-    uint16_t mic = codec_ready
-        ? (muted ? COL_LIGHT_GRAY : (active ? COL_WHITE : COL_CYAN))
-        : COL_RED;
-    uint16_t accent = codec_ready
-        ? (muted ? COL_DARK_GRAY : (active ? COL_GREEN : COL_DIM_CYAN))
-        : COL_RED;
-
-    lcd_fill_rect(0, 34, LCD_W, 184, COL_BLACK);
-
-    // Mic capsule outline.
-    lcd_fill_rect(cx - 10, 58, cx + 11, 62, mic);
-    lcd_fill_rect(cx - 15, 62, cx + 16, 66, mic);
-    lcd_fill_rect(cx - 18, 66, cx - 14, 112, mic);
-    lcd_fill_rect(cx + 14, 66, cx + 18, 112, mic);
-    lcd_fill_rect(cx - 15, 112, cx + 16, 116, mic);
-    lcd_fill_rect(cx - 10, 116, cx + 11, 120, mic);
-
-    if (active && codec_ready && !muted) {
-        lcd_fill_rect(cx - 10, 72, cx + 11, 106, COL_DIM_CYAN);
-    }
-
-    // Pickup frame and stand.
-    lcd_fill_rect(cx - 30, 92, cx - 26, 114, mic);
-    lcd_fill_rect(cx + 26, 92, cx + 30, 114, mic);
-    lcd_fill_rect(cx - 26, 120, cx + 27, 124, mic);
-    lcd_fill_rect(cx - 2, 124, cx + 3, 148, mic);
-    lcd_fill_rect(cx - 20, 148, cx + 21, 152, mic);
-
-    // Tiny level meter: enough movement to show life, not a bright animation.
-    lcd_fill_rect(cx - 30, 166, cx + 31, 170, COL_DARK_GRAY);
-    if (codec_ready && !muted && level > 0) {
-        int meter_w = (int)(level * 61U / VAD_FULL_LEVEL);
-        if (meter_w < 2) meter_w = 2;
-        lcd_fill_rect(cx - 30, 166, cx - 30 + meter_w, 170, accent);
-    }
-
-    lcd_fill_rect(0, 184, LCD_W, 204, COL_BLACK);
-    zh_center(188, !codec_ready ? "麥克風故障" : (muted ? "已靜音 平放中" : (active ? "收音中" : "待命")),
-              !codec_ready ? COL_RED : (muted ? COL_LIGHT_GRAY : (active ? COL_GREEN : COL_CYAN)), 1);
-    if (muted) {
-        lcd_draw_thick_line(cx - 28, 150, cx + 28, 62, 4, COL_RED);
-    } else if (!codec_ready) {
-        lcd_draw_thick_line(cx - 28, 154, cx + 28, 58, 5, COL_RED);
-        lcd_draw_thick_line(cx - 28, 58, cx + 28, 154, 5, COL_RED);
-    }
-}
-
-// Presenter screen: orange right-arrow on black. Mic is muted in this mode.
-static volatile bool g_presenter_redraw = false;
 volatile TickType_t g_passkey_hold_until = 0;   // keep passkey on screen
-// Presenter-screen draws come from two tasks (LCD task, NimBLE host task).
+// Screens are drawn by the display task and, for the pairing number, the NimBLE host task.
 StaticSemaphore_t g_pres_lcd_mu_buf;
 SemaphoreHandle_t g_pres_lcd_mu = NULL;
 
