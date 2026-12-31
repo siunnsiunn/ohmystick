@@ -679,6 +679,55 @@ func log(_ s: String) {
     }
 }
 
+/// Keeps the Bluetooth link to the paired stick without anybody doing anything: when to connect, when to
+/// try a failed step again, when to give up on a link that hangs and start over. No CoreBluetooth in here,
+/// so `btmic wifi-selftest` can play every case through (LinkKeeper only decides, Listener does it).
+struct LinkKeeper {
+    enum State: Equatable { case idle, connecting, opening, ready, dropping }
+    enum Action { case none, connect, subscribe, drop, forget }
+    private(set) var state = State.idle
+    private var since = 0.0          // when this state began
+    private var retryAt = 0.0        // idle: not before
+    private var failures = 0         // links that never became usable, in a row
+    private var subscribeAt: Double? // the subscription was refused: ask again then
+    private var tries = 0
+
+    private mutating func go(_ s: State, _ now: Double) { state = s; since = now; subscribeAt = nil; tries = 0 }
+    /// Seconds to wait after n failures: 2, 4, 8 ... at most 60.
+    private var pause: Double { min(60, Double(1 << min(failures, 6))) }
+
+    mutating func started(_ now: Double)      { go(.connecting, now) }       // stays pending until the stick is in range
+    mutating func connected(_ now: Double)    { go(.opening, now) }
+    mutating func subscribed(_ now: Double)   { failures = 0; go(.ready, now) }
+    mutating func refused(_ now: Double)      { if state == .opening { tries += 1; subscribeAt = now + 2 } }
+    mutating func lost(_ now: Double) {
+        if state == .opening || state == .dropping { failures += 1; retryAt = now + pause } else { retryAt = now }
+        go(.idle, now)
+    }
+    mutating func radioOff(_ now: Double)     { failures = 0; retryAt = now; go(.idle, now) }
+    /// The Mac woke up: what it believes about the link is from before the sleep.
+    mutating func woke(_ now: Double) -> Action {
+        failures = 0; retryAt = now
+        switch state {
+        case .idle, .dropping: return .none
+        default: go(.dropping, now); failures = -1; return .drop          // -1: this restart is not a failure
+        }
+    }
+    mutating func tick(_ now: Double) -> Action {
+        switch state {
+        case .idle: return now >= retryAt ? .connect : .none
+        case .opening:
+            if now - since > 15 || tries > 4 { go(.dropping, now); return .drop }
+            if let t = subscribeAt, now >= t { subscribeAt = nil; return .subscribe }
+            return .none
+        case .dropping:
+            if now - since > 5 { lost(now); return .forget }               // macOS never said it is closed
+            return .none
+        case .connecting, .ready: return .none
+        }
+    }
+}
+
 final class Listener: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
@@ -707,14 +756,36 @@ final class Listener: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         self.pressReturn = pressReturn
         super.init()
         central = CBCentralManager(delegate: self, queue: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            log("the Mac woke up, renewing the link to the stick")
+            self.act(self.keeper.woke(self.now()))
+        }
         startWifi()
     }
 
     // ---- finding the stick -------------------------------------------------
     private var scanTimer: Timer?
+    private var keeper = LinkKeeper()
+    private var audioChar: CBCharacteristic?
+    private var toldMissing = false
+    private func now() -> Double { ProcessInfo.processInfo.systemUptime }
+
+    private func act(_ a: LinkKeeper.Action) {
+        switch a {
+        case .none: break
+        case .connect: findDevice()
+        case .subscribe: if let p = peripheral, let ch = audioChar { p.setNotifyValue(true, for: ch) }
+        case .drop:
+            log("starting the Bluetooth link over")
+            if let p = peripheral { central.cancelPeripheralConnection(p) }
+        case .forget: resetLink()
+        }
+    }
 
     /// Forgets the current stick, so findDevice() can look again.
     private func resetLink() {
+        audioChar = nil
         peripheral = nil; ctrlChar = nil; active = false; idleTimeout?.cancel(); heartbeat?.invalidate(); heartbeat = nil
     }
 
@@ -728,15 +799,20 @@ final class Listener: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         case .poweredOn:
             log("Bluetooth on, looking for the stick")
             resetLink()                      // anything held from before Bluetooth went off is stale
-            findDevice()
+            keeper.radioOff(now())
+            act(keeper.tick(now()))
             if scanTimer == nil {
-                scanTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.findDevice() }
+                scanTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+                    guard let self = self, self.central.state == .poweredOn else { return }
+                    self.act(self.keeper.tick(self.now()))
+                }
             }
         case .unauthorized:
             log("Bluetooth permission denied: System Settings > Privacy & Security > Bluetooth")
         default:
             log("Bluetooth state \(c.state.rawValue)")
             resetLink()                      // no disconnect callback comes when the radio is switched off
+            keeper.radioOff(now())
         }
     }
 
@@ -751,8 +827,10 @@ final class Listener: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     private func findDevice() {
         guard peripheral == nil, central.state == .poweredOn else { return }
-        // Only devices macOS itself holds as paired and connected are candidates (it
-        // hides the HID service from apps, so query our own service); no scan fallback.
+        // The first time, only a device macOS itself holds as paired and connected is a candidate (it
+        // hides the HID service from apps, so query our own service). After that the stick is known by
+        // its identifier and we ask for it ourselves: macOS does not always reconnect a paired keyboard
+        // to an app, and this request stays open until the stick is in range. Never a scan by name.
         let pin = pinnedID()
         for p in central.retrieveConnectedPeripherals(withServices: [btmicService]) {
             if let pin = pin {
@@ -764,29 +842,42 @@ final class Listener: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
                 connect(p); return
             }
         }
+        guard let pin = pin else { return }
+        if let p = central.retrievePeripherals(withIdentifiers: [pin]).first {
+            connect(p)
+        } else if !toldMissing {
+            toldMissing = true
+            log("macOS no longer knows the stick of \(Listener.pinFile): pair it in System Settings > Bluetooth; if it was paired anew, delete that file")
+        }
     }
 
     private func connect(_ p: CBPeripheral) {
         peripheral = p
         p.delegate = self
         log("connecting to \(p.name ?? "?")")
+        toldMissing = false
+        keeper.started(now())
         central.connect(p, options: nil)
     }
 
     func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
         log("connected, discovering services")
+        keeper.connected(now())
         p.discoverServices([btmicService])
     }
 
     func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
         log("connect failed: \(error?.localizedDescription ?? "?")")
-        peripheral = nil
+        resetLink()
+        keeper.connected(now()); keeper.lost(now())      // counts as a failure, so the next tries are spaced out
     }
 
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
-        log("disconnected")
-        peripheral = nil; ctrlChar = nil; active = false; idleTimeout?.cancel()
-        heartbeat?.invalidate(); heartbeat = nil
+        log("disconnected\(error.map { ": " + $0.localizedDescription } ?? "")")
+        guard p.identifier == peripheral?.identifier else { return }
+        resetLink()
+        keeper.lost(now())
+        act(keeper.tick(now()))                           // the usual case: ask for it again at once
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
@@ -800,20 +891,36 @@ final class Listener: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
         for c in s.characteristics ?? [] {
-            if c.uuid == btmicAudio { p.setNotifyValue(true, for: c) }
+            if c.uuid == btmicAudio { audioChar = c; p.setNotifyValue(true, for: c) }
             if c.uuid == btmicCtrl { ctrlChar = c }
         }
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) {
-        if let e = error { log("subscribe failed: \(e.localizedDescription)") }
-        else {
+        guard c.uuid == btmicAudio else { return }
+        if let e = error {
+            log("subscribe failed, trying again: \(e.localizedDescription)")
+            keeper.refused(now())
+        } else if !c.isNotifying {
+            keeper.refused(now())
+        } else {
+            keeper.subscribed(now())
             log("ready: hold the front button on BT REC and talk")
             // The stick only treats this Mac as present while it hears this every few seconds.
             send(.ping)
             heartbeat?.invalidate()
             heartbeat = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.beat() }
         }
+    }
+
+    /// The stick got new firmware or restarted its services: what we hold is no longer valid.
+    func peripheral(_ p: CBPeripheral, didModifyServices invalidated: [CBService]) {
+        guard invalidated.contains(where: { $0.uuid == btmicService }) else { return }
+        log("the stick's services changed, discovering them again")
+        ctrlChar = nil; audioChar = nil
+        heartbeat?.invalidate(); heartbeat = nil
+        keeper.connected(now())
+        p.discoverServices([btmicService])
     }
 
     // ---- receiving ---------------------------------------------------------
@@ -980,7 +1087,9 @@ final class Listener: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             if let s = session { bytes += [UInt8(s & 0xFF), UInt8(s >> 8)] }
             p.writeValue(Data(bytes), for: ch, type: .withoutResponse)
         }
-        wifiLink?.send(c, session: session)
+        // Over Wi-Fi the PING also says that stored notes are filed here, never pasted (bit 0), so the
+        // stick may send them; older sticks ignore the number.
+        wifiLink?.send(c, session: c == .ping ? peerStoresNotes : session)
     }
 
     // ---- the stick over Wi-Fi ------------------------------------------------
@@ -1051,6 +1160,16 @@ func wifiPairingKey() -> Data? {
     }
     key = key.trimmingCharacters(in: .whitespaces)
     return key.utf8.count >= wifiKeyMinLength ? Data(key.utf8) : nil
+}
+
+let peerStoresNotes: UInt16 = 0x0001      // PEER_STORES in main/wifimic.c
+
+/// The answer to a stick that broadcasts "which computer knows my pairing key?" (main/setup_util.h):
+/// "OMSR1", our TCP port, HMAC(key, "D" nonce port). nil for anything else.
+func findReply(_ q: [UInt8], psk: Data, port: UInt16) -> Data? {
+    guard q.count == 21, Array(q[0..<5]) == Array("OMSQ1".utf8) else { return nil }
+    let p = Data([UInt8(port & 0xFF), UInt8(port >> 8)])
+    return Data("OMSR1".utf8) + p + wifiMac(psk, 0x44, Data(q[5...]), p)
 }
 
 private func wifiMac(_ psk: Data, _ tag: UInt8, _ x: Data, _ y: Data) -> Data {
@@ -1182,6 +1301,7 @@ final class WifiReceiver {
             let e = errno; close(fd)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(e))
         }
+        answerFinders()
         Thread.detachNewThread { [self] in
             while true {
                 var peerAddr = sockaddr_in()
@@ -1197,6 +1317,39 @@ final class WifiReceiver {
                     close(cfd); continue
                 }
                 Thread.detachNewThread { self.serve(cfd, peer: text) }
+            }
+        }
+    }
+
+    /// UDP on the same port number: lets the stick find this Mac without anybody typing an address.
+    /// Not being able to listen is no reason to stop: the address can still be typed on the stick.
+    private func answerFinders() {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard bound == 0 else { log("Wi-Fi: cannot answer the stick's search (UDP \(port)), errno \(errno)"); close(fd); return }
+        Thread.detachNewThread { [psk, port] in
+            var buf = [UInt8](repeating: 0, count: 64)
+            while true {
+                var from = sockaddr_in()
+                var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let n = withUnsafeMutablePointer(to: &from) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, &buf, buf.count, 0, $0, &len) }
+                }
+                if n < 0 { if errno == EINTR { continue }; close(fd); return }
+                guard Self.isLocalNetwork(UInt32(bigEndian: from.sin_addr.s_addr)),
+                      let answer = findReply(Array(buf[0..<n]), psk: psk, port: port) else { continue }
+                _ = answer.withUnsafeBytes { raw in
+                    withUnsafePointer(to: &from) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(fd, raw.baseAddress!, raw.count, 0, $0, len) }
+                    }
+                }
             }
         }
     }
@@ -1275,6 +1428,7 @@ final class Probe: NSObject, CBCentralManagerDelegate {
 /// `btmic wifi-selftest`: the receiver and a stand-in for the stick (same steps as main/wifimic.c)
 /// talk over loopback; no Bluetooth, no transcription, nothing is pasted.
 func wifiSelfTest() -> Never {
+    let findReplyTestHex = "4f4d535231fcb7dd9306f51012713b9314105d1c5e2ba6397e3123d84312861206414c1d86581a"
     let key = Data("selftest-pairing-key-0123".utf8)
     let wrong = Data("not-the-pairing-key-0000".utf8)
     let port: UInt16 = 47198
@@ -1396,6 +1550,39 @@ func wifiSelfTest() -> Never {
     let body = (try? String(contentsOfFile: cpath, encoding: .utf8)) ?? ""
     check(body.range(of: #"^\d{4}-\d{2}-\d{2} \d+\n$"#, options: .regularExpression) != nil, "count file holds only a date and a number")
     check(((try? FileManager.default.attributesOfItem(atPath: cpath)[.posixPermissions]) as? Int) == 0o600, "count file is 0600")
+    // The Bluetooth link: every way it can break, played through second by second.
+    do {
+        func run(_ k: inout LinkKeeper, _ t: inout Double, _ seconds: Double, _ hit: (inout LinkKeeper, LinkKeeper.Action, Double) -> Void) {
+            let end = t + seconds
+            while t < end { t += 1; let a = k.tick(t); hit(&k, a, t) }
+        }
+        var k = LinkKeeper(), t = 100.0, n = 0
+        check(k.tick(t) == .connect, "link: connects at once")
+        k.started(t); run(&k, &t, 7200) { _, a, _ in if a != .none { n += 1 } }
+        check(n == 0 && k.state == .connecting, "link: out of range for two hours: the request stays open")
+        k.connected(t); k.subscribed(t); k.lost(t)
+        check(k.tick(t) == .connect, "link: stick switched off and on: asked for again at once")
+        k.started(t); k.connected(t); k.refused(t); n = 0
+        run(&k, &t, 4) { _, a, _ in if a == .subscribe { n += 1 } }
+        check(n == 1, "link: a refused subscription is asked for again")
+        k.subscribed(t); check(k.state == .ready, "link: and then it is ready")
+        check(k.woke(t) == .drop, "link: after sleep the old link is dropped")
+        k.lost(t); n = 0; run(&k, &t, 3) { _, a, _ in if a == .connect { n += 1 } }
+        check(n >= 1, "link: and a new one asked for within 3 s")
+        k.started(t); k.connected(t); k.subscribed(t); _ = k.woke(t); var forgot = false
+        run(&k, &t, 8) { _, a, _ in if a == .forget { forgot = true } }
+        check(forgot && k.state == .idle, "link: no word about the old link: forgotten after 5 s")
+        var starts: [Double] = []                                     // a stick that connects but never works
+        k = LinkKeeper(); t = 0
+        run(&k, &t, 600) { k, a, now in if a == .connect { starts.append(now); k.started(now); k.connected(now) } else if a == .drop { k.lost(now) } }
+        let gaps = zip(starts.dropFirst(), starts).map { $0 - $1 }
+        check(starts.count >= 6 && gaps.max() ?? 99 <= 80 && gaps.last ?? 0 > gaps.first ?? 0, "link: a hanging link is started over, less and less often (\(starts.count) times in 10 min)")
+    }
+    // the same bytes as tools/test/setup_test.c and winvoice.py --selftest
+    let q = Array("OMSQ1".utf8) + (0..<16).map { UInt8($0) }
+    let hex = findReply(q, psk: Data("test-pairing-key".utf8), port: 47100)?.map { String(format: "%02x", $0) }.joined()
+    check(hex == findReplyTestHex, "answer to the stick's search: \(hex ?? "nil")")
+    check(findReply(Array(q.dropLast()), psk: key, port: 1) == nil, "a malformed search is ignored")
     check(WifiReceiver.isLocalNetwork(0xC0A80170) && !WifiReceiver.isLocalNetwork(0x08080808), "address filter")
     if ProcessInfo.processInfo.environment["BTMIC_SELFTEST_PIC"] == "1", let p = pic {     // what the stick would draw
         for y in 0..<16 {

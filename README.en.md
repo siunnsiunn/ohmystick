@@ -6,20 +6,27 @@ A small launcher firmware for the M5Stack StickS3 (ESP32-S3): a pocket voice-inp
 
 Forked from [voxstick](https://github.com/openbrt/voxstick) by openbrt (MIT). The original USB microphone app is kept intact.
 
-## Six apps
+## Apps
 
-The menu is a two-column grid, all six apps on one page. The **side button** moves the highlight, the **front button** opens an app, the **side button** leaves it. The screen dims after 15 s and turns off after 30 s. The on-screen text is in Traditional Chinese.
+The stick starts in **voice notes**: just talk. The bottom line of every screen says what the two buttons do now, front button on the left, side button on the right. Hold to talk, or tap to start and tap again to stop. The on-screen text is in Traditional Chinese.
+
+The menu has five entries (side button: next, front button: open):
 
 | App | What it does |
 |---|---|
-| **USB MIC** | The original voxstick: a USB microphone plus HID keyboard. Tap the front button for `Ctrl+F12`, hold for `Enter`; lying flat, screen up, mutes the mic |
-| **WHISPER** (live dictation) | Hold the front button and talk; audio streams over BLE to a Mac helper, local Whisper transcribes it, the text is pasted at the cursor |
-| **NOTE** (voice notes) | Same, but works with no Mac nearby: recordings go to the stick's flash (12 slots, 30 s each) and upload automatically when you are back on the NOTE screen with the Mac helper running. The text goes to an inbox and is not pasted |
-| **SLIDE** | Bluetooth slide clicker: front = next, side = previous |
-| **TIMER** | Hourglass countdown: side button picks 1/3/5/10/15/30 min, front button starts and pauses; turning the stick over also starts it; when time is up the screen blinks and it chimes three times softly |
-| **Status** (DIAG) | A plain-language status page: link, pending notes, battery, whether the stick restarted itself, and the pairing entry |
+| **語音筆記** (voice notes) | Works with no computer: recordings are kept on the stick (12 of up to 30 s) and sent by themselves once a computer is there. The text goes to an inbox and is not pasted |
+| **藍牙聽寫** (Bluetooth dictation) | Audio goes to the Mac over BLE, local Whisper transcribes it, the text is pasted at the cursor |
+| **Wi-Fi聽寫** (Wi-Fi dictation) | The same over the local network, to a Mac or a Windows PC (encrypted, both sides prove the pairing key) |
+| **狀態** (status) | Link, waiting recordings, battery, whether the stick restarted itself, and the pairing entry |
+| **工具** (tools) | Wi-Fi setup, USB microphone (the original voxstick), slide clicker, hourglass |
 
-USB MIC, SLIDE and TIMER use **hold the front button for about 2.5 s** to return to the menu.
+If the link breaks during a dictation, that take is kept as a note and sent later. Screens that report a problem say why and what to do next. In the USB microphone, slide clicker and hourglass, **hold the front button for about 3 s** to return to the menu.
+
+**Wi-Fi setup**: open it under tools, scan the QR code with a phone, pick the network and type the password and pairing key on the page that opens. The computer's address may stay empty; the stick finds it on the local network.
+
+**Reconnecting**: pair once. After the stick was off, out of range, or the Mac slept, the Mac helper connects again and collects waiting notes by itself (not yet verified on hardware). It only accepts the stick it was first paired with (`~/.btmic-device`).
+
+**Undelivered recordings** (also dictations cut off by a lost link) are stored **unencrypted** on the stick until a computer confirms them. The Windows helper uses cloud recognition and does not take stored notes unless you set `stick_notes = true`.
 
 ## Requirements
 

@@ -147,15 +147,6 @@ void imu_task(void *arg)
                          flat ? "flat" : "upright",
                          (long)az,
                          flat_mute_enabled ? "on" : "off");
-                // Refresh the LCD when not in VAD-display mode so the
-                // user has visual confirmation of the mute state.
-                if (!g_vad_display_enabled) {
-                    if (flat && flat_mute_enabled) {
-                        lcd_status(COL_DIM_RED);
-                    } else {
-                        lcd_status(g_codec_ready ? COL_GREEN : COL_RED);
-                    }
-                }
             }
         }
         vTaskDelay(pdMS_TO_TICKS(IMU_POLL_MS));

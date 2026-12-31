@@ -7,7 +7,7 @@
 void enter_rom_download_mode(const char *reason)
 {
     g_vad_display_enabled = false;
-    lcd_status(COL_BLUE);
+    lcd_notice("更新模式", "等電腦裝新程式", "畫面不會再變");
     ESP_LOGW(TAG, "%s - rebooting into ROM download mode", reason);
     REG_SET_BIT(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
     // Give logs/LCD/USB callbacks a short chance to drain before reset.

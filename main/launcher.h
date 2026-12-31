@@ -1,10 +1,10 @@
 #pragma once
 // A launcher entry ("app"). The menu, button dispatch, screen sleep, BLE start-up
 // and USB-mic gating are all driven from this table, so a new feature is one
-// source file plus one line in the table in main.c.
+// source file plus one line in a table in apps.c.
 //
 //   static uint32_t my_tick(bool first) { ...draw if needed...; return 100; }
-//   const app_t app_my = { .name = "MY APP", .color = COL_CYAN, .icon = my_icon,
+//   const app_t app_my = { .name = "MY APP", .name_zh = "我的", .icon = my_icon,
 //                          .flags = APP_BLE, .tick = my_tick, ... };
 //
 // Callbacks run on the display task (tick) or the button task (the rest); keep
@@ -17,13 +17,13 @@
 #define APP_BLE         0x04   // start the BLE radio on entry
 #define APP_SYNC        0x08   // stored voice notes may upload to the Mac
 #define APP_MAINT       0x10   // flash housekeeping (erasing voice-note slots) is fine
+#define APP_FOLDER      0x40   // opens the second menu page instead of a screen
 #define APP_HOLD_EXITS  0x20   // holding the front button for 2.5 s returns to the menu
 
 typedef struct app_s {
     const char *name;                       // menu label, ASCII, uppercase letters/digits
     const char *name_zh;                    // Traditional Chinese label for the menu (UTF-8, see zh_font.c)
     const char *desc_zh;                    // one-line description shown under the grid when selected
-    uint16_t    color;                      // RGB565
     void      (*icon)(int x, int y, uint16_t fg, uint16_t bg);   // 28x28 at (x, y)
     uint32_t    flags;
 

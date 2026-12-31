@@ -1,0 +1,33 @@
+name: tests without hardware
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  firmware-logic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -yq gcc libmbedtls-dev zbar-tools && pip install --quiet --break-system-packages cryptography pillow
+      - run: tools/test/run.sh screens
+      - if: always()
+        run: python3 tools/sim/sheet.py screens screens.png
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: all-screens
+          path: screens.png
+
+  mac-helper:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: swiftc -O -o /tmp/btmic tools/btmic/btmic.swift
+      - run: TZ=Asia/Taipei /tmp/btmic wifi-selftest      # its day-count check is written for this time zone

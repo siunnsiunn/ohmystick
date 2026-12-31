@@ -154,7 +154,6 @@ static esp_err_t pmic_probe(void)
 {
     if (i2c_master_probe(g_i2c_bus, 0x6E, 100) != ESP_OK) {
         ESP_LOGE(TAG, "no pmic at 0x6E");
-        lcd_status(COL_RED);
         return ESP_ERR_NOT_FOUND;
     }
     g_pmic_addr = 0x6E;

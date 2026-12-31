@@ -1,15 +1,15 @@
 # 狀態頁（DIAG）怎麼讀
 
-選單最後一格「狀態」。前鍵短按在「摘要」和「詳細」兩頁之間切換，前鍵長按 2 秒開啟 60 秒的新裝置配對（螢幕會顯示配對碼）。
+選單第四項「狀態」。前鍵短按在「摘要」和「詳細」兩頁之間切換，前鍵長按 2 秒開啟 60 秒的新裝置配對（螢幕會顯示配對碼）。
 
 ## 摘要頁（給一般使用者）
 
-大字結論：狀態良好 / 請留意 / 有問題。下面五行：
+大字是結論。下面五行：
 
 | 行 | 意思 |
 |---|---|
-| 電腦連線 | 已連上、沒連上 |
-| 待傳筆記 | 還存在 Stick 裡、尚未傳到 Mac 的語音筆記數量 |
+| 電腦 | 藍牙或 Wi-Fi 有沒有連上 |
+| 待傳錄音 | 還存在 Stick 裡、尚未傳到 Mac 的語音筆記數量 |
 | 電量 | 百分比與充電中；剛開機或讀不到時顯示「量測中」 |
 | 新裝置 | 已鎖定（不能配新裝置）或配對中 |
 | 本機 | 穩定，或「曾自動重開」 |
@@ -37,7 +37,8 @@ LINK／PENDING／UPLOAD（上傳原因與次數）／BATT／READ（電池讀值�
 介面中文字使用 12 px 的 Fusion Pixel 繁中點陣字（OFL-1.1，見 `main/ZH_FONT_LICENSE.md`）。新增或修改任何中文字串後，要重跑產生器再編譯：
 
 ```
-python3 tools/font/gen_zh_font.py <fusion-pixel-12px-monospaced-zh_tw.bdf>
+python3 tools/font/gen_zh_font.py <fusion-pixel-12px-monospaced-zh_tw.bdf 或 ark-pixel-font/assets/glyphs/12>
+python3 tools/font/gen_zh_font.py --check      # 只檢查有沒有缺字，測試也會跑
 ```
 
-中文最大放大 3 倍（`ZH_MAX_SCALE`），暫存區大小與它綁定。
+字級只有三種：12、24、36 px。顏色只用 `ui.h` 裡的 `COL_*`。

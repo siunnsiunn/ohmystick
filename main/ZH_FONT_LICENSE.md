@@ -1,6 +1,7 @@
 # 字型授權
 
 `zh_font.c` 內的點陣字形取自 [Fusion Pixel Font](https://github.com/TakWolf/fusion-pixel-font)（12 px、zh-TW 字形，版本 2026.10.25），只保留畫面用到的字，以 `tools/font/gen_zh_font.py` 產生。
+部分字形取自 [Ark Pixel Font](https://github.com/TakWolf/ark-pixel-font)（同一作者、同為 OFL-1.1，Fusion Pixel 的來源字型之一）。
 字型採用 SIL Open Font License 1.1，授權全文如下。
 
 ```
