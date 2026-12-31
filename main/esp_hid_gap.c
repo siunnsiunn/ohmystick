@@ -18,7 +18,7 @@
 #include "esp_random.h"
 
 extern void ble_presenter_show_passkey(uint32_t passkey);
-extern void ble_presenter_set_state(int st);
+#include "ble_presenter.h"
 
 // 1 = Just Works (no passkey, like AirMouseS3); 0 = passkey shown on the LCD.
 #ifndef VOX_BLE_JUST_WORKS
