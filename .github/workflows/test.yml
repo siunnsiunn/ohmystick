@@ -30,4 +30,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: swiftc -O -o /tmp/btmic tools/btmic/btmic.swift
-      - run: /tmp/btmic wifi-selftest
+      - run: TZ=Asia/Taipei /tmp/btmic wifi-selftest      # its day-count check is written for this time zone

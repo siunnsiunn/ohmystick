@@ -913,6 +913,20 @@ void vox_pair_service(void)
     }
     if (s_pair_until_us && now >= s_pair_until_us) s_pair_until_us = 0;
 
+    /* Nobody connected and not advertising: the stick would be invisible until it is restarted. The
+     * disconnect handler advertises again by itself; this catches the times that did not work. */
+    static int64_t idle_since = 0;
+    if (s_cur_conn != BLE_HS_CONN_HANDLE_NONE || ble_gap_adv_active() || ble_presenter_state() < 6) {
+        idle_since = 0;
+    } else if (!idle_since) {
+        idle_since = now;
+    } else if (now - idle_since > 3000000) {
+        idle_since = 0;
+        int rc = esp_hid_ble_gap_adv_start();
+        ESP_LOGW(TAG, "was not advertising, started again: %d", rc);
+        if (rc == 0) ble_presenter_set_state(6);
+    }
+
     bool open = s_pair_until_us != 0 || count == 0;
 #if VOX_BLE_JUST_WORKS
     ble_hs_cfg.sm_sec_lvl = open ? base_lvl : 1;
@@ -1017,9 +1031,7 @@ nimble_hid_gap_event(struct ble_gap_event *event, void *arg)
 #endif
         if (event->enc_change.status == 0) s_pair_until_us = 0;      /* a pairing succeeded: close the window */
         ble_presenter_set_state(event->enc_change.status == 0 ? 61 : 98);
-        rc = ble_gap_conn_find(event->enc_change.conn_handle, &desc);
-        assert(rc == 0);
-        ble_hid_task_start_up();
+        ble_hid_task_start_up();      /* the link may be gone already: nothing here may depend on it */
         return 0;
 
     case BLE_GAP_EVENT_NOTIFY_TX:
@@ -1039,7 +1051,7 @@ nimble_hid_gap_event(struct ble_gap_event *event, void *arg)
         /* A new pairing over an existing bond is only welcome while the window is open. */
         if (!s_pair_until_us) { s_sec_rejected++; return BLE_GAP_REPEAT_PAIRING_IGNORE; }
         rc = ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc);
-        assert(rc == 0);
+        if (rc != 0) return BLE_GAP_REPEAT_PAIRING_IGNORE;
         ble_store_util_delete_peer(&desc.peer_id_addr);
 
         /* Return BLE_GAP_REPEAT_PAIRING_RETRY to indicate that the host should

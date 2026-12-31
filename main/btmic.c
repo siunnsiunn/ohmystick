@@ -83,6 +83,7 @@ static volatile bool     s_take_flat = false;      // the last live take was lyi
 static volatile bool     s_link_broke = false;     // the link went away during the live take being recorded
 static volatile bool     s_live_wait = false;      // a live take was sent and no DONE/ERR has come back
 static TickType_t        s_live_wait_until = 0;
+static volatile uint16_t s_ping_conn = BLE_HS_CONN_HANDLE_NONE;   // the connection the helper pings on
 static volatile uint16_t s_retry_sess = 0;         // Mac asked for this session to be sent again
 static volatile bool     s_retry_flag = false;
 // A stored recording that has been sent and is waiting for the Mac's DONE. It is
@@ -137,7 +138,7 @@ static int audio_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctx
 
 static int ctrl_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
-    (void)conn; (void)attr; (void)arg;
+    (void)attr; (void)arg;
     if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_UNLIKELY;
     // [status] or [status, session lo, session hi], or the 6 byte 'R' result of stick_msg.h
     uint8_t buf[8] = {0};
@@ -157,6 +158,7 @@ static int ctrl_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
     uint16_t sess = len >= 3 ? (uint16_t)(buf[1] | (buf[2] << 8)) : 0;
     if (b == CTRL_PING) {
         s_last_ping = xTaskGetTickCount();
+        s_ping_conn = conn;
         s_ping_seen = true;
         return 0;
     }
@@ -242,6 +244,7 @@ void btmic_on_disconnect(void)
     s_link_ok = false;
     s_sub = false;
     s_ping_seen = false;
+    s_ping_conn = BLE_HS_CONN_HANDLE_NONE;
     s_link_broke = true;                           // a take in progress goes on into RAM and is kept as a note
     take_link_lost(TAKE_BLE);
     s_conn = BLE_HS_CONN_HANDLE_NONE;
@@ -265,7 +268,22 @@ static bool link_compute(void)
 // The display and button tasks must never call into the NimBLE host (ble_gap_*,
 // ble_att_*): it takes the host lock, and the recording task holds that lock
 // while it notifies. They read this cached answer instead.
-static void link_refresh(void) { s_link_ok = link_compute(); }
+static void link_refresh(void)
+{
+    s_link_ok = link_compute();
+    // The Mac helper talks to us but its subscription got lost: nothing could ever be sent. Drop the link;
+    // the helper connects again by itself and starts from scratch.
+    static TickType_t deaf_since = 0;
+    TickType_t now = xTaskGetTickCount();
+    bool deaf = !s_sub && s_ping_seen && s_ping_conn != BLE_HS_CONN_HANDLE_NONE && now - s_last_ping < pdMS_TO_TICKS(PEER_ALIVE_MS);
+    if (!deaf) deaf_since = 0;
+    else if (!deaf_since) deaf_since = now ? now : 1;
+    else if (now - deaf_since > pdMS_TO_TICKS(10000)) {
+        deaf_since = 0;
+        ESP_LOGW(TAG, "the helper is there but not subscribed: starting the link over");
+        ble_gap_terminate(s_ping_conn, BLE_ERR_REM_USER_CONN_TERM);
+    }
+}
 static bool link_ready(void)   { return s_link_ok; }
 
 // Live audio gives up quickly (late audio is useless); stored recordings keep
