@@ -7,8 +7,16 @@
 | 檔案 | 位址 | SHA-256 |
 |---|---|---|
 | `bootloader.bin` | `0x0` | `01ff8d7066155330d2b38645cd7690d79b6081896afde4b9d7160ae7a9c1ec90`（和 wifi-lan 相同） |
-| `partition-table.bin` | `0x8000` | `5295e8c42d6fb5f95e4e8a185932c6191d27cfc5078322475347e40e71af815a`（和 wifi-lan 相同） |
+| `partition-table.bin` | `0x8000` | `785ee333edb7f2c544ae9c917314cde6bdc2f5189dbda21471c7adb886082f9e`（和 wifi-lan 相同） |
 | `voxstick.bin` | `0x10000` | `4855c6f3e6bb9e91bf79493f9f2dca09dc93c602072d65bed93df43f32b8b9b5` |
+
+> **2026-12-31 更正**：這個資料夾原本的 `partition-table.bin`（SHA-256 `5295e8c4…`）漏了語音筆記用的 `inbox` 分區。
+> 用它刷過的 Stick，「語音筆記」一按就顯示「已滿」，「狀態」頁的待傳筆記卻是「無」。
+> 修法是只補寫分區表，不用重刷韌體。`0x8000` 這一格以外的內容（Wi-Fi 設定、藍牙配對、收件匣區的資料）都不會動到：
+>
+> ```bat
+> py -m esptool --chip esp32s3 -b 460800 write_flash 0x8000 partition-table.bin
+> ```
 
 **還沒在實機上測過。** 順序很重要：先更新電腦端、確認舊韌體不受影響，再刷新韌體，這樣出問題比較好定位。
 
