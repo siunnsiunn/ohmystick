@@ -6,20 +6,23 @@ M5Stack StickS3（ESP32-S3）的小型啟動器韌體：一支隨身的語音輸
 
 從 [voxstick](https://github.com/openbrt/voxstick)（openbrt，MIT）分支而來，原本的 USB 麥克風功能完整保留。
 
-## 六個功能
+## 功能
 
-開機後是兩欄格狀的選單，六個功能一頁看完。**側鍵**切換選中的格子，**前鍵**進入，**側鍵**離開。畫面 15 秒後變暗、30 秒後熄屏。
+開機就停在**語音筆記**，可以直接說話，不用先選功能。畫面最下面一行永遠寫著兩顆鍵現在做什麼：左邊是**前鍵**，右邊是**側鍵**。錄音可以按住說，也可以按一下開始、再按一下結束。
+
+選單有五項，側鍵換下一項，前鍵打開：
 
 | 功能 | 做什麼 |
 |---|---|
-| **USB 麥克風** | 原版 voxstick：同時是 USB 麥克風和 HID 鍵盤。單擊前鍵送 `Ctrl+F12`、長按送 `Enter`；平放（螢幕朝上）自動靜音 |
-| **即時聽寫** | 按住前鍵說話，錄音經藍牙串流到 Mac，本機 Whisper 轉寫，文字自動貼到游標處 |
-| **語音筆記** | 同上，但沒有 Mac 也能錄：錄音存在 Stick 的快閃記憶體（12 筆、每筆最長 30 秒），回到畫面且 Mac 在線時自動補傳，文字進收件夾，不貼上 |
-| **簡報翻頁** | 藍牙翻頁筆：前鍵下一頁、側鍵上一頁 |
-| **沙漏** | 倒數計時：側鍵選 1／3／5／10／15／30 分鐘，前鍵開始與暫停，沙子從上漏到下；也可以把 Stick 立著翻過去開始；時間到螢幕閃「時間到」並輕響三聲 |
-| **狀態** | 白話的狀態頁：連線、待傳筆記、電量、是否曾自動重開，附配對入口 |
+| **語音筆記** | 沒有電腦也能錄，錄音先存在 Stick 裡（12 筆、每筆最長 30 秒），電腦連上後自動補傳。文字進收件夾，不貼上 |
+| **藍牙聽寫** | 錄音經藍牙傳到 Mac，本機 Whisper 轉寫，文字自動貼到游標處 |
+| **Wi-Fi聽寫** | 同上，經同一個區域網路傳到 Mac 或 Windows 電腦（加密，雙方驗證配對碼） |
+| **狀態** | 連線、待傳錄音、電量、是否曾自動重開，附配對入口 |
+| **工具** | Wi-Fi 設定、USB 麥克風（原版 voxstick）、簡報翻頁、沙漏 |
 
-USB 麥克風、簡報翻頁、沙漏沒有「離開」的側鍵動作，改為**按住前鍵約 2.5 秒**回選單。
+聽寫途中斷線時，那一段錄音不會丟掉，會變成待傳筆記，連上後補傳。出問題的畫面會寫原因和下一步。USB 麥克風、簡報翻頁、沙漏**按住前鍵約 3 秒**回選單。
+
+**Wi-Fi 設定**：進「工具」的 Wi-Fi 設定，用手機掃 Stick 螢幕上的 QR 碼，在跳出的頁面選 Wi-Fi、填密碼和配對碼。電腦位址可以留空，Stick 會自己在區域網路找。
 
 ## 需求
 
@@ -66,10 +69,16 @@ tools/btmic/install-agent.sh   # 登入時自動啟動、當掉自動重啟（�
 - 已經有配對裝置時，Stick **鎖定，拒絕新的配對**。要加新裝置：進「狀態」頁，**長按前鍵 2 秒**，開放 60 秒的配對視窗，這段時間螢幕會顯示配對碼。
 - 沒有通過驗證的連線與未驗證的舊配對會被拒絕或清除。
 
+## 重新連線
+
+配對只要做一次。Stick 關機再開、離開範圍再回來、Mac 睡眠再喚醒之後，btmic 會自己重新連線並補傳，不需要取消配對（這一版尚未在實機驗證）。只認第一次配對的那一支（識別碼在 `~/.btmic-device`）；換了一支 Stick 才需要刪除這個檔案。詳見 [`docs/BT-MIC.md`](docs/BT-MIC.md) 的 v1.5。
+
 ## 隱私
 
 - 音訊只在你的 Mac 上處理：沒有雲端辨識，沒有外送請求。
 - 辨識後的文字放在你的家目錄：`~/btmic-inbox.md`（給人讀）、`~/btmic-inbox.jsonl`（給 agent 取件）。
+- 還沒送達的錄音（包括斷線沒傳完的聽寫）以**未加密**的形式存在 Stick 裡，電腦確認收到才刪除。Stick 遺失時，裡面的未傳錄音可以被讀出。
+- Windows 端用雲端辨識（Azure 或 Groq），預設不收 Stick 補傳的筆記；要在 `winvoice.ini` 自己打開 `stick_notes = true`。
 - **選用、預設關閉**：設定 `~/.btmic-cloud-dir` 後，每筆語音筆記會多存一份獨立檔案到你指定的同步資料夾（例如 iCloud Drive）。開啟前請先想過內容是否可以離開這台 Mac，見 [`docs/NOTE-CLOUD.md`](docs/NOTE-CLOUD.md)。
 
 ## 語音筆記的收件夾
@@ -102,6 +111,14 @@ Stick 是一個複合 USB 裝置，電腦同時看到一支 16 kHz 麥克風和�
 
 **Windows 聽寫**：跑不動本機 Whisper 的 Windows 電腦（或不支援繁中 Win+H 的 Windows 10），可以用 [`tools/winvoice`](tools/winvoice/README.md)：在 USB 麥克風模式下按前鍵錄音，送 Azure 語音或 Groq Whisper 轉成繁體中文後貼上。
 
+## 測試
+
+```sh
+tools/test/run.sh      # 不需要 Stick：儲存、設定、畫面、選單、Wi-Fi 傳輸（約 40 秒）
+```
+
+拿真正的韌體原始碼在電腦上編譯執行，也會把全部畫面畫成圖片。藍牙、麥克風、螢幕和電池仍要用實機確認。
+
 ## 文件
 
 | 文件 | 內容 |
@@ -118,6 +135,7 @@ Stick 是一個複合 USB 裝置，電腦同時看到一支 16 kHz 麥克風和�
 
 - 本專案以 [MIT](LICENSE) 授權，繼承自上游 voxstick。
 - 介面中文字使用 [Fusion Pixel Font](https://github.com/TakWolf/fusion-pixel-font)（SIL OFL-1.1），見 [`main/ZH_FONT_LICENSE.md`](main/ZH_FONT_LICENSE.md)。
+- QR 碼產生器使用 Project Nayuki 的 [QR Code generator](https://www.nayuki.io/page/qr-code-generator-library)（MIT）。
 - Breeze-ASR-25 為聯發創新基地的開源模型（Apache 2.0）。
 - USB UAC 骨架參考 [atomic14/esp32-usb-uac-experiments](https://github.com/atomic14/esp32-usb-uac-experiments)；StickS3 電源晶片與編解碼器初始化參考 [m5stack/M5Unified](https://github.com/m5stack/M5Unified) 與 [m5stack/M5GFX](https://github.com/m5stack/M5GFX)。
 - 使用 Espressif 的 `usb_device_uac`、`esp_codec_dev` 與 `espressif2022/bmi270` 元件。
